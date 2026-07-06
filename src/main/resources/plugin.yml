@@ -3,11 +3,17 @@ version: '${version}'
 main: com.fastsync.FastSync
 api-version: '1.21'
 folia-supported: true
+paper-plugin-loader: com.fastsync.FastSyncPluginLoader
 authors: [FastSync]
 description: High-performance cross-server player data synchronization using NBT byte[] serialization with LZ4/ZSTD compression
 website: https://github.com/EllanServer/FastSync
 
 libraries:
+  - com.zaxxer:HikariCP:7.1.0
+  - at.yawk.lz4:lz4-java:1.11.0
+  - com.github.luben:zstd-jni:1.5.7-11
+  - org.jooq:jooq:3.21.6
+  - io.r2dbc:r2dbc-spi:1.0.0.RELEASE
   - com.mysql:mysql-connector-j:9.7.0
   - org.redisson:redisson:4.6.1
   - org.reactivestreams:reactive-streams:1.0.4

@@ -49,8 +49,8 @@ echo "[2/5] Preparing e2e/plugins directory..."
 rm -rf "${PLUGINS_DIR}"
 mkdir -p "${PLUGINS_DIR}"
 
-# Single JAR: Sparrow libs are shaded in, Maven Central deps are
-# auto-downloaded by Paper via plugin.yml libraries.
+# Thin JAR: runtime libraries are resolved by Paper via plugin.yml
+# libraries and FastSyncPluginLoader.
 cp "build/libs/${MAIN_JAR}" "${PLUGINS_DIR}/"
 
 echo "Plugin: ${PLUGINS_DIR}/${MAIN_JAR}"

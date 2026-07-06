@@ -104,7 +104,7 @@ Redis 只负责协调（通知谁该重试），数据库的 fencing token + ver
 
 ### 2. 安装后端插件
 
-将 `build/libs/FastSync-1.0.0.jar` 放到每个 Paper/Folia 服务端的 `plugins/` 目录。Sparrow-NBT 已 shade 进 JAR，其余 Maven Central 依赖由 Paper 在首次启动时自动下载。无需 `--add-opens` 或任何 JVM 参数。
+将 `build/libs/FastSync-1.0.0.jar` 放到每个 Paper/Folia 服务端的 `plugins/` 目录。该文件是 thin JAR；Maven Central 依赖由 Paper 在首次启动时自动下载，Sparrow 依赖由 FastSyncPluginLoader 从 Momirealms 仓库解析。无需 `--add-opens` 或任何 JVM 参数。
 
 同一 FastSync 集群应运行相同 Minecraft 数据版本。插件本身可分别运行于 1.21.11–26.2，但原生 ItemStack codec 无法保证把 26.2 新物品/组件无损降级到 1.21.11；不要让不同 Minecraft 版本共享同一个 `cluster-id` 数据命名空间。
 

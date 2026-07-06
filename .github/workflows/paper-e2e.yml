@@ -61,8 +61,8 @@ jobs:
         run: |
           rm -rf e2e/plugins
           mkdir -p e2e/plugins
-          # Single JAR: Sparrow libs are shaded in, Maven Central deps are
-          # auto-downloaded by Paper via plugin.yml libraries.
+          # Thin JAR: runtime libraries are resolved by Paper via plugin.yml
+          # libraries and FastSyncPluginLoader.
           cp build/libs/FastSync-1.0.0.jar e2e/plugins/
           chmod -R 777 e2e/plugins
           echo "Plugin: $(ls -1 e2e/plugins)"

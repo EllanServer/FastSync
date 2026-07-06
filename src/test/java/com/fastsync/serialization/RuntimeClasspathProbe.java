@@ -2,10 +2,10 @@ package com.fastsync.serialization;
 
 import java.util.Arrays;
 
-/** Verifies native codecs from the final shaded artifact, not Gradle's classpath. */
-public final class ShadowRuntimeProbe {
+/** Verifies native codecs from the plugin JAR plus resolved runtime libraries. */
+public final class RuntimeClasspathProbe {
 
-    private ShadowRuntimeProbe() {
+    private RuntimeClasspathProbe() {
     }
 
     public static void main(String[] args) {
@@ -15,7 +15,7 @@ public final class ShadowRuntimeProbe {
         CompressionUtil.setAlgorithm(CompressionUtil.CompressionAlgorithm.ZSTD);
         byte[] wrapped = CompressionUtil.wrap(raw, 0);
         if (!Arrays.equals(raw, CompressionUtil.unwrap(wrapped))) {
-            throw new AssertionError("ZSTD round-trip from shadow JAR failed");
+            throw new AssertionError("ZSTD round-trip from plugin runtime classpath failed");
         }
     }
 }

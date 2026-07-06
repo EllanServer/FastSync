@@ -5,7 +5,6 @@ import java.util.zip.ZipFile
 
 plugins {
     java
-    id("com.gradleup.shadow") version "9.4.3"
 }
 
 repositories {
@@ -34,6 +33,10 @@ val paperApiVersion = if (paperVersion.startsWith("26.")) {
     "$paperVersion-R0.1-SNAPSHOT"
 }
 val paperJavaVersion = if (paperVersion.startsWith("26.")) 25 else 21
+val toolchainJavaVersion = maxOf(
+    paperJavaVersion,
+    JavaVersion.current().majorVersion.toInt()
+)
 
 // Gradle normally derives the consumer JVM attribute from --release (21),
 // which correctly protects runtime dependencies but prevents a Java 25
@@ -58,10 +61,10 @@ if (paperJavaVersion == 25) {
 //
 // Strategy:
 //   - Sparrow-NBT / Sparrow-YAML (not on Maven Central) → implementation,
-//     shaded into the JAR by the shadowJar task.
+//     loaded at runtime by FastSyncPluginLoader.
 //   - Self-contained Maven Central libs (HikariCP, LZ4, ZSTD, jOOQ)
-//     → implementation and shaded into the JAR; relocated where JNI/SPI rules
-//     permit, avoiding cold-start downloads and classpath conflicts.
+//     → implementation for local tests; declared in plugin.yml `libraries:`
+//     so Paper downloads them at startup instead of building a fat JAR.
 //   - Complex Maven Central libs (Redisson, MySQL connector, reactive-streams)
 //     → compileOnly for compilation; declared in plugin.yml `libraries:` so
 //     Paper downloads them at startup. These have deep transitive chains
@@ -93,9 +96,9 @@ dependencies {
     compileOnly("io.netty:netty-codec:4.2.15.Final")
     compileOnly("io.netty:netty-resolver:4.2.15.Final")
 
-    // Self-contained runtime deps: shaded into the JAR (implementation) so
-    // the plugin does not depend on downloading them at cold start. Relocated
-    // in shadowJar to avoid classpath conflicts with other plugins.
+    // Self-contained runtime deps: implementation keeps local tests and
+    // JavaExec probes representative. The published plugin remains a thin
+    // JAR; Paper resolves these Maven Central libraries from plugin.yml.
     implementation("com.zaxxer:HikariCP:7.1.0")
     implementation("at.yawk.lz4:lz4-java:1.11.0")
     implementation("com.github.luben:zstd-jni:1.5.7-11")
@@ -107,9 +110,8 @@ dependencies {
     // jOOQ 3.21 has a transitive dependency on io.r2dbc:r2dbc-spi (jOOQ's R2DBC
     // support). jOOQ's static initializer references io.r2dbc.spi.ConnectionFactory
     // even when only the JDBC DSL is used, so r2dbc-spi MUST be on the runtime
-    // classpath. We shade it in (NOT relocated — it is a pure SPI interface
-    // package and jOOQ's reflection looks up the literal io.r2dbc.spi.* names).
-    // Keeping it out of plugin.yml libraries avoids one more cold-start download.
+    // classpath. Paper loads it from plugin.yml libraries; keep the original
+    // io.r2dbc.* package because jOOQ reflects over those literal names.
     implementation("io.r2dbc:r2dbc-spi:1.0.0.RELEASE")
 
     // Complex runtime deps with deep transitive chains (netty / jackson /
@@ -123,7 +125,8 @@ dependencies {
     compileOnly("org.redisson:redisson:4.6.1")
     compileOnly("org.reactivestreams:reactive-streams:1.0.4")
 
-    // Sparrow libraries: shaded into the JAR (not on Maven Central).
+    // Sparrow libraries: loaded by FastSyncPluginLoader from Momirealms at
+    // runtime because Paper's plugin.yml libraries only target Maven Central.
     // sparrow-redis-message-broker removed — replaced by Redisson.
     implementation("net.momirealms:sparrow-nbt:0.18.8")
     implementation("net.momirealms:sparrow-yaml:1.0.8")
@@ -160,7 +163,8 @@ java {
     toolchain {
         // 26.2 API artifacts are Java 25 class files. The plugin itself still
         // targets Java 21 bytecode so one JAR runs on Paper 1.21.11 and 26.2.
-        languageVersion.set(JavaLanguageVersion.of(paperJavaVersion))
+        // Newer local JDKs are safe because javac still emits --release 21.
+        languageVersion.set(JavaLanguageVersion.of(toolchainJavaVersion))
     }
 }
 
@@ -227,7 +231,7 @@ val ci = tasks.register("ci") {
     description = "Full CI pipeline: build, package, and test."
     // Java's build lifecycle already depends on both assemble and check. Do not
     // add clean as a sibling dependency: with org.gradle.parallel=true Gradle
-    // may delete class outputs while compileTestJava/shadowJar are reading them.
+    // may delete class outputs while compile/test tasks are reading them.
     // Call `./gradlew clean ci` when an explicitly clean local build is needed.
     dependsOn("build")
 }
@@ -302,50 +306,20 @@ val velocityJar = tasks.register<Jar>("velocityJar") {
 }
 
 // =============================================================================
-// Main JAR: Paper/Folia backend plugin (shadowJar)
+// Main JAR: Paper/Folia backend plugin (thin jar)
 // =============================================================================
-// Self-contained runtime deps (HikariCP, LZ4, ZSTD, jOOQ) + Sparrow
-// libraries are shaded into this JAR and relocated where safe.
-// Complex deps (Redisson, MySQL connector, reactive-streams) are declared in
-// plugin.yml `libraries:` and auto-downloaded by Paper at startup. The manifest
+// Runtime libraries are intentionally not packaged into this artifact.
+// Maven Central dependencies are listed in plugin.yml `libraries:` and
+// Sparrow is resolved by FastSyncPluginLoader from Momirealms. The manifest
 // declares `paperweight-mappings-namespace: mojang` so Paper skips its
 // PluginRemapper.
-tasks.shadowJar {
+tasks.named<Jar>("jar") {
     group = "build"
-    description = "Packages the Paper/Folia backend plugin JAR with runtime dependencies shaded + relocated."
+    description = "Packages the Paper/Folia backend plugin thin JAR."
     archiveBaseName.set("FastSync")
     archiveVersion.set(version.toString())
     archiveClassifier.set("")
 
-    // Shade the self-contained runtime deps + Sparrow libraries. Complex deps
-    // (Redisson, MySQL connector, reactive-streams) are excluded — they stay
-    // in plugin.yml `libraries:` and are downloaded by Paper at startup.
-    // NOTE: io.r2dbc is shaded WITHOUT relocation — jOOQ's static initializer
-    // references io.r2dbc.spi.ConnectionFactory by literal class name, so the
-    // package must keep its original io.r2dbc.* name.
-    dependencies {
-        exclude {
-            val group = it.moduleGroup
-            !group.startsWith("net.momirealms")
-                && !group.startsWith("com.zaxxer")
-                && !group.startsWith("at.yawk")
-                && !group.startsWith("org.jooq")
-                && !group.startsWith("com.github.luben")
-                && !group.startsWith("io.r2dbc")
-        }
-    }
-
-    // Relocate shaded libraries to avoid classpath conflicts with other plugins.
-    // io.r2dbc is intentionally NOT relocated — see comment above.
-    relocate("com.zaxxer.hikari", "com.fastsync.libs.hikari")
-    relocate("net.jpountz", "com.fastsync.libs.lz4")
-    // Do NOT relocate zstd-jni. Its native symbols are bound to the original
-    // com.github.luben.zstd package; relocating it produces UnsatisfiedLinkError.
-    relocate("org.jooq", "com.fastsync.libs.jooq")
-
-    // Strip META-INF signatures and duplicate metadata
-    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA",
-            "META-INF/maven/**", "META-INF/LICENSE*", "META-INF/NOTICE*")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 
     manifest {
@@ -357,33 +331,30 @@ tasks.shadowJar {
     }
 }
 
-// Disable the plain jar task — shadowJar is the main artifact.
-tasks.named("jar") {
-    enabled = false
-}
-
 tasks.named("assemble") {
-    dependsOn("shadowJar", velocityJar)
+    dependsOn("jar", velocityJar)
 }
 
-val verifyShadowRuntime = tasks.register<JavaExec>("verifyShadowRuntime") {
+val verifyPluginRuntime = tasks.register<JavaExec>("verifyPluginRuntime") {
     group = "verification"
-    description = "Loads the final shadow JAR and exercises JNI-backed ZSTD."
-    dependsOn("shadowJar", "testClasses")
-    classpath = files(tasks.shadowJar.flatMap { it.archiveFile }) + sourceSets["test"].output
-    mainClass.set("com.fastsync.serialization.ShadowRuntimeProbe")
+    description = "Loads the thin plugin JAR with runtime libraries and exercises JNI-backed ZSTD."
+    dependsOn("jar", "testClasses")
+    classpath = files(tasks.named<Jar>("jar").flatMap { it.archiveFile }) +
+        sourceSets["test"].output +
+        configurations.runtimeClasspath.get()
+    mainClass.set("com.fastsync.serialization.RuntimeClasspathProbe")
 }
 
 val verifyPluginMetadata = tasks.register("verifyPluginMetadata") {
     group = "verification"
     description = "Verifies that plugin.yml in the final JAR contains resolved metadata."
-    dependsOn("shadowJar")
-    val shadowArchive = tasks.shadowJar.flatMap { it.archiveFile }
-    inputs.file(shadowArchive)
+    dependsOn("jar")
+    val pluginArchive = tasks.named<Jar>("jar").flatMap { it.archiveFile }
+    inputs.file(pluginArchive)
     doLast {
-        val pluginYml = ZipFile(shadowArchive.get().asFile).use { zip ->
+        val pluginYml = ZipFile(pluginArchive.get().asFile).use { zip ->
             val entry = checkNotNull(zip.getEntry("plugin.yml")) {
-                "Final shadow JAR does not contain plugin.yml"
+                "Final plugin JAR does not contain plugin.yml"
             }
             zip.getInputStream(entry).bufferedReader().use { it.readText() }
         }
@@ -392,6 +363,9 @@ val verifyPluginMetadata = tasks.register("verifyPluginMetadata") {
         }
         check("\${" !in pluginYml) {
             "plugin.yml still contains an unresolved template placeholder"
+        }
+        check("paper-plugin-loader: com.fastsync.FastSyncPluginLoader" in pluginYml) {
+            "plugin.yml does not declare the runtime dependency loader"
         }
     }
 }
@@ -415,7 +389,7 @@ val verifyJava21Bytecode = tasks.register("verifyJava21Bytecode") {
 }
 
 tasks.named("check") {
-    dependsOn("test", verifyShadowRuntime, verifyPluginMetadata, verifyJava21Bytecode)
+    dependsOn("test", verifyPluginRuntime, verifyPluginMetadata, verifyJava21Bytecode)
 }
 
 val jmhBenchmark = tasks.register<JavaExec>("jmhBenchmark") {
