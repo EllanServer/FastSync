@@ -126,7 +126,7 @@ dependencies {
     // Sparrow libraries: shaded into the JAR (not on Maven Central).
     // sparrow-redis-message-broker removed — replaced by Redisson.
     implementation("net.momirealms:sparrow-nbt:0.18.8")
-    implementation("net.momirealms:sparrow-yaml:1.0.7")
+    implementation("net.momirealms:sparrow-yaml:1.0.8")
 
     // Test
     testImplementation(platform("org.junit:junit-bom:6.1.1"))
