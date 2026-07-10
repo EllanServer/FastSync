@@ -1,7 +1,7 @@
 # ============================================================
 # FastSync Proxy Configuration
 # ============================================================
-# This config is for the Velocity proxy plugin only.
+# This config is shared by the Velocity and BungeeCord proxy plugins.
 # Backend Paper/Folia servers use their own config.yml.
 # ============================================================
 
@@ -13,6 +13,24 @@
 status:
   # Query timeout (ms) when collecting status from backends
   query-timeout-ms: 3000
+
+# ------------------------------------------------------------
+# Proxy-Assisted Preloading
+# ------------------------------------------------------------
+preload:
+  enabled: false
+  bind-host: "127.0.0.1"
+  # The built-in endpoint is plaintext. Keep it loopback behind a TLS reverse
+  # proxy, or explicitly opt in only for an isolated private network.
+  allow-insecure-bind: false
+  port: 8765
+  path: "/fastsync/preload"
+  cluster-id: "survival-main"
+  # Must match preload.shared-secret on every backend (minimum 32 characters).
+  shared-secret: ""
+  # Complete source save + target preload window. Backends independently use
+  # the same deadline to release target locks and safely resume the source.
+  timeout-ms: 5000
 
 # ------------------------------------------------------------
 # Debug Settings

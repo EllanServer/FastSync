@@ -108,6 +108,16 @@ public class SyncManager {
     private final java.util.Set<UUID> bypassedPlayers = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<UUID, DeathState> deathStates = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> pendingLoadTimes = new ConcurrentHashMap<>();
+    // Vanilla fields already installed into playerdata/<uuid>.dat by the
+    // target preload path. The entry is created only when pre-login consumes a
+    // READY transfer, so a cancelled/stale preload can never suppress normal
+    // Bukkit application on a later login.
+    private final ConcurrentHashMap<UUID, Long> preAppliedVanillaFields = new ConcurrentHashMap<>();
+    // Target preloads own a real DB lock before PlayerJoinEvent makes them
+    // active. Keep those short-lived sessions heartbeating and remember a
+    // proven lock loss so pre-login can refuse stale in-memory data.
+    private final java.util.Set<UUID> preloadLockHolders = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<UUID> lostPreloadLocks = ConcurrentHashMap.newKeySet();
 
     // Track players whose data has been applied (actively playing)
     private final ConcurrentHashMap<UUID, Boolean> activePlayers = new ConcurrentHashMap<>();
@@ -245,6 +255,12 @@ public class SyncManager {
     // is in progress for a UUID, new online saves for that UUID are rejected
     // (they would collect a snapshot that races with the final save).
     private final java.util.Set<UUID> finalSaveInProgress = ConcurrentHashMap.newKeySet();
+
+    // Proxy-assisted source transitions. While present, heartbeat/periodic
+    // work must not race the handoff final save. A released version means the
+    // source committed its frozen snapshot and no longer owns the DB lock.
+    private final java.util.Set<UUID> handoffTransitionPlayers = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<UUID, Long> handoffReleasedVersions = new ConcurrentHashMap<>();
 
     // Track pending async saves for graceful shutdown
     private final AtomicInteger pendingSaveCount = new AtomicInteger(0);
@@ -569,6 +585,23 @@ public class SyncManager {
      * @return LoadResult indicating success, locked, or error
      */
     public LoadResult loadPlayerData(UUID uuid) {
+        return loadPlayerData(uuid, () -> false, Long.MAX_VALUE, (token, session) -> {});
+    }
+
+    /** Deadline-aware variant used only by proxy preload work. */
+    public LoadResult loadPlayerDataForPreload(
+            UUID uuid, java.util.function.BooleanSupplier cancelled,
+            long deadlineEpochMs,
+            java.util.function.BiConsumer<Long, String> ownershipAcquired) {
+        java.util.Objects.requireNonNull(cancelled, "cancelled");
+        java.util.Objects.requireNonNull(ownershipAcquired, "ownershipAcquired");
+        return loadPlayerData(uuid, cancelled, deadlineEpochMs, ownershipAcquired);
+    }
+
+    private LoadResult loadPlayerData(
+            UUID uuid, java.util.function.BooleanSupplier cancelled,
+            long deadlineEpochMs,
+            java.util.function.BiConsumer<Long, String> ownershipAcquired) {
         FastSyncEvents.FastSyncPreLoadEvent preLoadEvent =
             new FastSyncEvents.FastSyncPreLoadEvent(uuid, true);
         Bukkit.getPluginManager().callEvent(preLoadEvent);
@@ -588,7 +621,8 @@ public class SyncManager {
         }
         pendingLoadCount.incrementAndGet();
         try {
-            return loadPlayerDataInternal(uuid);
+            return loadPlayerDataInternal(
+                uuid, cancelled, deadlineEpochMs, ownershipAcquired);
         } finally {
             pendingLoadCount.decrementAndGet();
             if (loginLoadSemaphore != null) {
@@ -597,7 +631,10 @@ public class SyncManager {
         }
     }
 
-    private LoadResult loadPlayerDataInternal(UUID uuid) {
+    private LoadResult loadPlayerDataInternal(
+            UUID uuid, java.util.function.BooleanSupplier cancelled,
+            long deadlineEpochMs,
+            java.util.function.BiConsumer<Long, String> ownershipAcquired) {
         // Step 1: Try to acquire lock (returns fencing token on success)
         // P0 (round 10): generate a per-acquire lockSessionId so this session's
         // saves/releases/heartbeats can be distinguished from a prior session's
@@ -606,13 +643,29 @@ public class SyncManager {
         boolean locked = false;
         long fencingToken = 0;
         String lockSessionId = java.util.UUID.randomUUID().toString();
-        for (int i = 0; i < config.getLockMaxRetries(); i++) {
+        boolean preloadAttempt = deadlineEpochMs != Long.MAX_VALUE;
+        int attempt = 0;
+        while (preloadAttempt
+                ? !loadCancelled(cancelled, deadlineEpochMs)
+                : attempt < config.getLockMaxRetries()) {
+            attempt++;
+            if (loadCancelled(cancelled, deadlineEpochMs)) {
+                return LoadResult.error("Preload load was cancelled before lock acquisition");
+            }
             try {
                 LockResult lockResult = databaseManager.acquireLock(uuid, config.getServerName(), lockSessionId);
                 if (lockResult.acquired()) {
                     locked = true;
                     fencingToken = lockResult.fencingToken();
-                    playerLockSessions.put(uuid, lockSessionId);
+                    java.util.concurrent.locks.ReentrantLock ownershipLock = playerSaveLock(uuid);
+                    ownershipLock.lock();
+                    try {
+                        playerLockSessions.put(uuid, lockSessionId);
+                        playerFencingTokens.put(uuid, fencingToken);
+                        ownershipAcquired.accept(fencingToken, lockSessionId);
+                    } finally {
+                        ownershipLock.unlock();
+                    }
                     break;
                 }
 
@@ -620,13 +673,21 @@ public class SyncManager {
                 if (config.isDebug()) {
                     String holder = databaseManager.getLockHolder(uuid);
                     logger.info("Lock held by " + holder + " for " + uuid +
-                        " (attempt " + (i + 1) + "/" + config.getLockMaxRetries() + ")");
+                        " (attempt " + attempt + (preloadAttempt
+                            ? ", deadline-aware preload)" : "/" + config.getLockMaxRetries() + ")"));
                 }
 
                 // If Redis is available, wait for real-time RELEASED notification
-                // instead of blindly sleeping
-                if (redissonManager != null && redissonManager.isHealthy()) {
-                    boolean released = redissonManager.waitForLockRelease(uuid, config.getLockRetryIntervalMs());
+                // instead of blindly sleeping. Proxy preload deliberately does
+                // not use this branch: its source/target orchestration travels
+                // over the authenticated WebSocket and retries the authoritative
+                // DB lock directly until the shared transfer deadline.
+                if (!preloadAttempt && redissonManager != null && redissonManager.isHealthy()) {
+                    long waitMs = boundedLoadWait(deadlineEpochMs);
+                    if (waitMs <= 0 || cancelled.getAsBoolean()) {
+                        return LoadResult.error("Preload load deadline elapsed while waiting for lock");
+                    }
+                    boolean released = redissonManager.waitForLockRelease(uuid, waitMs);
                     if (released && config.isDebug()) {
                         logger.info("Received lock release notification for " + uuid);
                     }
@@ -652,7 +713,11 @@ public class SyncManager {
                     // Whether or not we got the notification, retry acquiring
                 } else {
                     // Fallback: sleep and retry
-                    Thread.sleep(config.getLockRetryIntervalMs());
+                    long waitMs = boundedLoadWait(deadlineEpochMs);
+                    if (waitMs <= 0 || cancelled.getAsBoolean()) {
+                        return LoadResult.error("Preload load deadline elapsed while waiting for lock");
+                    }
+                    Thread.sleep(waitMs);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -667,6 +732,12 @@ public class SyncManager {
             return LoadResult.locked();
         }
 
+        if (loadCancelled(cancelled, deadlineEpochMs)) {
+            releaseCancelledLoad(uuid, fencingToken, lockSessionId,
+                "preload cancelled after lock acquisition");
+            return LoadResult.error("Preload load was cancelled after lock acquisition");
+        }
+
         // Step 2: Load data from database.
         // Use loadPlayerDataRow() unconditionally — it returns the full row
         // including component_bitmap and component_generation, so we avoid a
@@ -677,6 +748,11 @@ public class SyncManager {
 
             com.fastsync.database.DatabaseManager.PlayerDataRow loaded =
                 databaseManager.loadPlayerDataRow(uuid);
+            if (loadCancelled(cancelled, deadlineEpochMs)) {
+                releaseCancelledLoad(uuid, fencingToken, lockSessionId,
+                    "preload cancelled after database read");
+                return LoadResult.error("Preload load was cancelled after database read");
+            }
             componentCursors.put(uuid,
                 new ComponentCursor(loaded.componentGeneration(), loaded.componentBitmap()));
             verifyComponentBaselineConsistency(uuid, loaded.hasData(),
@@ -689,6 +765,11 @@ public class SyncManager {
             }
 
             if (!loaded.hasData()) {
+                if (loadCancelled(cancelled, deadlineEpochMs)) {
+                    releaseCancelledLoad(uuid, fencingToken, lockSessionId,
+                        "preload cancelled before empty-data install");
+                    return LoadResult.error("Preload load was cancelled before empty-data install");
+                }
                 // New player or no saved data - still store fencing token and version for save
                 pendingEmptyData.add(uuid);
                 pendingLoadTimes.put(uuid, System.currentTimeMillis());
@@ -729,14 +810,17 @@ public class SyncManager {
             // Release the lock via the unified helper (fail-closed on null
             // token/session; catches SQLException AND RuntimeException so a
             // defensive IllegalArgumentException can't escape the load path).
-            releaseOwnedLockAndNotify(uuid, fencingToken, lockSessionId, "checksum failure");
+            if (deadlineEpochMs == Long.MAX_VALUE) {
+                releaseOwnedLockAndNotify(uuid, fencingToken, lockSessionId, "checksum failure");
+            }
             clearComponentBaseline(uuid);
             return LoadResult.error("Data checksum mismatch - possible corruption");
             }
 
             PlayerData data = PlayerDataSerializer.deserialize(decompressed);
 
-            // Phase 3: merge per-component overrides from player_component table.
+            // Merge independently fingerprinted field overrides from the
+            // player_component table (the table name is retained from schema v2).
             // loaded already contains component_bitmap AND component_generation
             // (from the single loadPlayerDataRow call above), so no second
             // round-trip is needed. Only load component rows that match the
@@ -788,8 +872,23 @@ public class SyncManager {
                                 + name + "' on " + uuid + " (stored=" + cd.checksum()
                                 + ") — refusing to apply baseline over a corrupt override");
                         }
+                        byte[] storedFingerprint = cd.fingerprint();
+                        if (storedFingerprint.length != 32
+                                || !java.security.MessageDigest.isEqual(
+                                    DatabaseManager.computeFingerprint(decompressedComp),
+                                    storedFingerprint)) {
+                            throw new IOException("Field fingerprint mismatch for '"
+                                + name + "' on " + uuid
+                                + " - refusing to apply an unverifiable override");
+                        }
                         try {
-                            PlayerDataSerializer.deserializeComponent(name, decompressedComp, data);
+                            com.fastsync.sync.dirty.SyncField field;
+                            try {
+                                field = com.fastsync.sync.dirty.SyncField.valueOf(name);
+                            } catch (IllegalArgumentException unknown) {
+                                throw new IOException("Unknown synchronized field '" + name + "'", unknown);
+                            }
+                            PlayerDataSerializer.deserializeField(field, decompressedComp, data);
                         } catch (Exception e) {
                             // Includes ItemSerializationException from a corrupt
                             // item inside the component.
@@ -820,6 +919,13 @@ public class SyncManager {
                     " (raw=" + loaded.data().length + " bytes, decompressed=" + decompressed.length + " bytes)");
             }
 
+            if (loadCancelled(cancelled, deadlineEpochMs)) {
+                releaseCancelledLoad(uuid, fencingToken, lockSessionId,
+                    "preload cancelled after deserialization");
+                return LoadResult.error("Preload load was cancelled after deserialization");
+            }
+            playerVersions.put(uuid, loaded.version());
+            playerFencingTokens.put(uuid, fencingToken);
             pendingData.put(uuid, data);
             pendingLoadTimes.put(uuid, System.currentTimeMillis());
 
@@ -840,7 +946,9 @@ public class SyncManager {
         logger.log(Level.SEVERE, "Failed to load data for " + uuid, e);
         // Release lock on error — fail-closed: require both fencingToken and lockSessionId.
         // No tokenless release fallback (the 2-arg releaseLock was deleted).
-        releaseOwnedLockAndNotify(uuid, fencingToken, lockSessionId, "load error");
+        if (deadlineEpochMs == Long.MAX_VALUE) {
+            releaseOwnedLockAndNotify(uuid, fencingToken, lockSessionId, "load error");
+        }
         clearComponentBaseline(uuid);
         return LoadResult.error(e.getMessage());
     }
@@ -860,6 +968,7 @@ public class SyncManager {
         pendingLoadTimes.remove(uuid);
 
         if (bypassed) {
+            clearPreloadLockTracking(uuid);
             bypassedPlayers.add(uuid);
             if (config.isDebug()) {
                 logger.info("FastSync load/apply bypassed by FastSyncPreLoadEvent for " + uuid);
@@ -879,6 +988,7 @@ public class SyncManager {
                 activePlayers.remove(uuid);
                 playerVersions.remove(uuid);
                 playerFencingTokens.remove(uuid);
+                clearPreloadLockTracking(uuid);
                 String emptyLockSession = playerLockSessions.remove(uuid);
                 if (dirtyMask != null) {
                     dirtyMask.remove(uuid);
@@ -891,7 +1001,18 @@ public class SyncManager {
                 player.kick(LegacyComponentSerializer.legacyAmpersand().deserialize(config.getLoadFailKickMessage()));
                 return;
             }
-            activePlayers.put(uuid, true);
+            if (!promotePreloadLockToActive(uuid)) {
+                logger.severe("[Preload] Target lock was lost before empty-data join for " + uuid);
+                failedJoinPlayers.add(uuid);
+                playerVersions.remove(uuid);
+                Long lostToken = playerFencingTokens.remove(uuid);
+                String lostSession = playerLockSessions.remove(uuid);
+                releaseLockAsyncBestEffort(uuid, lostToken, lostSession,
+                    "preload lock lost before empty-data join");
+                player.kick(LegacyComponentSerializer.legacyAmpersand()
+                    .deserialize(config.getLoadFailKickMessage()));
+                return;
+            }
             if (config.isDebug()) {
                 logger.info("No saved data to apply for " + uuid + " (new player, v"
                     + version + ", ft=" + fencingToken + ")");
@@ -905,6 +1026,7 @@ public class SyncManager {
             + " — refusing to mark active.");
         failedJoinPlayers.add(uuid);
         activePlayers.remove(uuid);
+        clearPreloadLockTracking(uuid);
         playerVersions.remove(uuid);
         Long ft = playerFencingTokens.remove(uuid); String lockSession = playerLockSessions.remove(uuid);
         clearComponentBaseline(uuid);
@@ -923,6 +1045,8 @@ public class SyncManager {
     }
 
         long startTime = config.isLogTiming() ? System.nanoTime() : 0;
+        Long installedMask = preAppliedVanillaFields.remove(uuid);
+        long vanillaMask = installedMask != null ? installedMask : 0L;
         if (dirtyMask != null) {
             dirtyMask.beginApply(uuid);
         }
@@ -934,11 +1058,15 @@ public class SyncManager {
         // client update packets. Keep clear-before-apply only as a fail-closed
         // behavior for an unexpectedly absent component.
         if (config.isClearBeforeApply()) {
-            if (config.isSyncInventory()) {
+            if (config.isSyncInventory()
+                    && !com.fastsync.preload.VanillaFieldMask.contains(
+                        vanillaMask, com.fastsync.preload.VanillaFieldMask.INVENTORY)) {
                 if (data.getInventory() == null) player.getInventory().clear();
                 if (data.getArmor() == null) player.getInventory().setArmorContents(null);
             }
-            if (config.isSyncEnderChest() && data.getEnderChest() == null) {
+            if (config.isSyncEnderChest() && data.getEnderChest() == null
+                    && !com.fastsync.preload.VanillaFieldMask.contains(
+                        vanillaMask, com.fastsync.preload.VanillaFieldMask.ENDER_CHEST)) {
                 player.getEnderChest().clear();
             }
             if (config.isSyncPotionEffects() && data.getPotionEffects() == null) {
@@ -952,12 +1080,16 @@ public class SyncManager {
         }
 
         // Inventory
-        if (config.isSyncInventory() && data.getInventory() != null) {
+        if (config.isSyncInventory() && data.getInventory() != null
+                && !com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.INVENTORY)) {
             setInventoryContents(player.getInventory(), data.getInventory());
         }
 
         // Armor
-        if (config.isSyncInventory() && data.getArmor() != null) {
+        if (config.isSyncInventory() && data.getArmor() != null
+                && !com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.INVENTORY)) {
             player.getInventory().setArmorContents(data.getArmor());
         }
 
@@ -973,12 +1105,16 @@ public class SyncManager {
         // The component-storage path's offhandState marker (see PlayerDataSerializer)
         // makes the field mandatory in the greenfield format; apply its value,
         // including null, directly.
-        if (config.isSyncInventory()) {
+        if (config.isSyncInventory()
+                && !com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.INVENTORY)) {
             player.getInventory().setItemInOffHand(data.getOffhand());
         }
 
         // Ender chest
-        if (config.isSyncEnderChest() && data.getEnderChest() != null) {
+        if (config.isSyncEnderChest() && data.getEnderChest() != null
+                && !com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.ENDER_CHEST)) {
             setEnderChestContents(player.getEnderChest(), data.getEnderChest());
         }
 
@@ -1000,21 +1136,28 @@ public class SyncManager {
                 maxHealth.setBaseValue(data.getMaxHealth());
                 targetMaxHealth = maxHealth.getValue();
             }
-            double health = Math.min(data.getHealth(), targetMaxHealth);
-            if (health > 0) {
-                player.setHealth(health);
+            if (!com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.HEALTH)) {
+                double health = Math.min(data.getHealth(), targetMaxHealth);
+                if (health > 0) {
+                    player.setHealth(health);
+                }
             }
         }
 
         // Food
-        if (config.isSyncFood()) {
+        if (config.isSyncFood()
+                && !com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.FOOD)) {
             player.setFoodLevel(data.getFoodLevel());
             player.setSaturation(data.getSaturation());
             player.setExhaustion(data.getExhaustion());
         }
 
         // Experience
-        if (config.isSyncExperience()) {
+        if (config.isSyncExperience()
+                && !com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.EXPERIENCE)) {
             player.setLevel(data.getExpLevel());
             player.setExp(data.getExpProgress());
             player.setTotalExperience(data.getTotalExperience());
@@ -1047,12 +1190,16 @@ public class SyncManager {
         }
 
         // Game mode
-        if (config.isSyncGameMode() && data.getGameMode() != null) {
+        if (config.isSyncGameMode() && data.getGameMode() != null
+                && !com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.GAME_MODE)) {
             player.setGameMode(data.getGameMode());
         }
 
         // Fire ticks
-        if (config.isSyncFireTicks()) {
+        if (config.isSyncFireTicks()
+                && !com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.FIRE_TICKS)) {
             player.setFireTicks(data.getFireTicks());
         }
 
@@ -1062,11 +1209,16 @@ public class SyncManager {
             // air supply. Restore the maximum first so custom capacities survive
             // the hop and the current value is interpreted against the right cap.
             player.setMaximumAir(data.getMaximumAir());
-            player.setRemainingAir(data.getRemainingAir());
+            if (!com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.AIR)) {
+                player.setRemainingAir(data.getRemainingAir());
+            }
         }
 
         // Flight status
-        if (config.isSyncFlight()) {
+        if (config.isSyncFlight()
+                && !com.fastsync.preload.VanillaFieldMask.contains(
+                    vanillaMask, com.fastsync.preload.VanillaFieldMask.FLIGHT)) {
             player.setAllowFlight(data.isAllowFlight());
             // Full-replace semantics: false must clear a target server's stale
             // flying state just as true enables it. collectPlayerData guarantees
@@ -1099,7 +1251,9 @@ public class SyncManager {
             locationStrategy.apply(player, data);
         }
 
-        activePlayers.put(uuid, true);
+        if (!promotePreloadLockToActive(uuid)) {
+            throw new IllegalStateException("target preload lock was lost before apply completed");
+        }
         // Store the version for optimistic concurrency on save
         playerVersions.put(uuid, data.getVersion());
         // Store the fencing token for stale-write defence on save
@@ -1130,6 +1284,7 @@ public class SyncManager {
             // and kick the player to prevent playing with corrupted state.
             failedJoinPlayers.add(uuid);
             activePlayers.remove(uuid);
+            clearPreloadLockTracking(uuid);
             playerVersions.remove(uuid);
             Long ft = playerFencingTokens.remove(uuid); String lockSession = playerLockSessions.remove(uuid);
             if (dirtyMask != null) {
@@ -1149,6 +1304,449 @@ public class SyncManager {
             if (dirtyMask != null) {
                 dirtyMask.endApply(uuid);
             }
+        }
+    }
+
+    private boolean loadCancelled(java.util.function.BooleanSupplier cancelled,
+                                  long deadlineEpochMs) {
+        return cancelled.getAsBoolean() || System.currentTimeMillis() >= deadlineEpochMs;
+    }
+
+    private long boundedLoadWait(long deadlineEpochMs) {
+        long configured = Math.max(1L, config.getLockRetryIntervalMs());
+        if (deadlineEpochMs == Long.MAX_VALUE) return configured;
+        return Math.min(configured, Math.max(0L, deadlineEpochMs - System.currentTimeMillis()));
+    }
+
+    private void releaseCancelledLoad(UUID uuid, long fencingToken,
+                                      String lockSessionId, String reason) {
+        pendingData.remove(uuid);
+        pendingEmptyData.remove(uuid);
+        pendingLoadTimes.remove(uuid);
+        clearComponentBaseline(uuid);
+        // Keep both the DB lock and its local token/session until the target
+        // coordinator's fenced discard pass. Releasing here would open a tiny
+        // window in which a new local login could acquire and overwrite these
+        // maps before the old cancellation finished cleaning them.
+        if (config.isDebug()) {
+            logger.fine("[Preload] " + reason + " for " + uuid
+                + "; retaining ft=" + fencingToken + "/session=" + lockSessionId
+                + " until coordinated discard");
+        }
+    }
+
+    // ==================== Proxy-Assisted Preload ====================
+
+    /**
+     * Capture the already-frozen source player and atomically save + release its
+     * authoritative lock. The normal per-player save lane is reused so an
+     * in-flight periodic save cannot overtake this final snapshot.
+     */
+    public java.util.concurrent.CompletableFuture<HandoffSaveResult> saveSourceForHandoff(Player player) {
+        UUID uuid = player.getUniqueId();
+        if (shuttingDown || protectionMode) {
+            return java.util.concurrent.CompletableFuture.completedFuture(
+                HandoffSaveResult.failed("synchronization service is not accepting handoffs"));
+        }
+        if (!activePlayers.containsKey(uuid) || bypassedPlayers.contains(uuid)
+                || quarantinedPlayers.contains(uuid)) {
+            return java.util.concurrent.CompletableFuture.completedFuture(
+                HandoffSaveResult.failed("player does not own an active FastSync session"));
+        }
+        if (!handoffTransitionPlayers.add(uuid)) {
+            return java.util.concurrent.CompletableFuture.completedFuture(
+                HandoffSaveResult.failed("another handoff is already in progress"));
+        }
+        finalSaveInProgress.add(uuid);
+
+        final PlayerData data;
+        try {
+            data = collectPlayerData(player);
+            if (!fireSaveEvent(player, data, SaveKind.HANDOFF)) {
+                handoffTransitionPlayers.remove(uuid);
+                finalSaveInProgress.remove(uuid);
+                return java.util.concurrent.CompletableFuture.completedFuture(
+                    HandoffSaveResult.failed("FastSyncSaveEvent cancelled the handoff save"));
+            }
+        } catch (Throwable failure) {
+            handoffTransitionPlayers.remove(uuid);
+            finalSaveInProgress.remove(uuid);
+            logger.log(Level.SEVERE, "[Preload] Failed to capture frozen source state for " + uuid, failure);
+            return java.util.concurrent.CompletableFuture.completedFuture(
+                HandoffSaveResult.failed("failed to capture frozen player state"));
+        }
+
+        java.util.concurrent.CompletableFuture<HandoffSaveResult> future =
+            new java.util.concurrent.CompletableFuture<>();
+        pendingSaveCount.incrementAndGet();
+        java.util.concurrent.locks.ReentrantLock saveLock = playerSaveLock(uuid);
+        Runnable task = () -> {
+            saveLock.lock();
+            try {
+                refreshVersionAndFencingToken(uuid, data);
+                SaveResult result = persistCollectedData(
+                    uuid, data, SaveKind.HANDOFF,
+                    com.fastsync.sync.dirty.ComponentDirtyMask.DirtySnapshot.EMPTY);
+                if (!result.success()) {
+                    handoffTransitionPlayers.remove(uuid);
+                    future.complete(HandoffSaveResult.failed(
+                        result.errorMessage() != null ? result.errorMessage() : result.failureReason().name()));
+                    return;
+                }
+
+                long committedVersion = result.actualVersion();
+                // Publish the released marker before removing active state so a
+                // concurrent quit event can never submit a second final save
+                // after the lock has already been handed off.
+                handoffReleasedVersions.put(uuid, committedVersion);
+                activePlayers.remove(uuid);
+                playerVersions.put(uuid, committedVersion);
+                playerFencingTokens.remove(uuid);
+                playerLockSessions.remove(uuid);
+                future.complete(HandoffSaveResult.success(committedVersion));
+            } catch (Throwable failure) {
+                handoffTransitionPlayers.remove(uuid);
+                logger.log(Level.SEVERE, "[Preload] Source handoff save failed for " + uuid, failure);
+                future.complete(HandoffSaveResult.failed(
+                    failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage()));
+            } finally {
+                finalSaveInProgress.remove(uuid);
+                saveLock.unlock();
+                pendingSaveCount.decrementAndGet();
+            }
+        };
+        try {
+            finalSaveExecutor.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+            pendingSaveCount.decrementAndGet();
+            handoffTransitionPlayers.remove(uuid);
+            finalSaveInProgress.remove(uuid);
+            future.complete(HandoffSaveResult.failed("final-save executor is saturated"));
+        }
+        return future;
+    }
+
+    /**
+     * Reacquire the source lock before unfreezing a failed transfer. Returning
+     * success is the only condition under which gameplay may resume.
+     */
+    public HandoffResumeResult resumeSourceAfterHandoff(UUID uuid, long expectedVersion,
+                                                         long deadlineEpochMs) {
+        Long releasedVersion = handoffReleasedVersions.get(uuid);
+        if (releasedVersion == null) {
+            handoffTransitionPlayers.remove(uuid);
+            Long currentToken = playerFencingTokens.get(uuid);
+            String currentSession = playerLockSessions.get(uuid);
+            return activePlayers.containsKey(uuid) && currentToken != null && currentToken > 0
+                    && currentSession != null && !currentSession.isBlank()
+                ? HandoffResumeResult.success(currentToken)
+                : HandoffResumeResult.failed("source handoff was not in a safely resumable state");
+        }
+        if (releasedVersion != expectedVersion) {
+            return HandoffResumeResult.failed("released version changed during rollback");
+        }
+
+        SQLException lastSqlFailure = null;
+        while (System.currentTimeMillis() < deadlineEpochMs) {
+            String session = UUID.randomUUID().toString();
+            long acquiredToken = 0L;
+            try {
+                LockResult lock = databaseManager.acquireLock(uuid, config.getServerName(), session);
+                if (!lock.acquired()) {
+                    Thread.sleep(Math.min(100L, config.getLockRetryIntervalMs()));
+                    continue;
+                }
+                acquiredToken = lock.fencingToken();
+                com.fastsync.database.DatabaseManager.PlayerDataRow row =
+                    databaseManager.loadPlayerDataRow(uuid);
+                if (row.version() != expectedVersion) {
+                    boolean released = databaseManager.releaseLock(
+                        uuid, config.getServerName(), acquiredToken, session);
+                    if (released) notifyLockReleased(uuid);
+                    return HandoffResumeResult.failed(
+                        "database version advanced from " + expectedVersion + " to " + row.version());
+                }
+
+                playerVersions.put(uuid, row.version());
+                playerFencingTokens.put(uuid, acquiredToken);
+                playerLockSessions.put(uuid, session);
+                if (row.hasData()) {
+                    playersWithBaseline.add(uuid);
+                    componentCursors.put(uuid,
+                        new ComponentCursor(row.componentGeneration(), row.componentBitmap()));
+                } else {
+                    clearComponentBaseline(uuid);
+                }
+                handoffReleasedVersions.remove(uuid, releasedVersion);
+                handoffTransitionPlayers.remove(uuid);
+                activePlayers.put(uuid, true);
+                publishCheckin(uuid, row.version(), acquiredToken);
+                return HandoffResumeResult.success(acquiredToken);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return HandoffResumeResult.failed("rollback interrupted");
+            } catch (SQLException e) {
+                lastSqlFailure = e;
+                if (acquiredToken > 0) {
+                    try {
+                        boolean released = databaseManager.releaseLock(
+                            uuid, config.getServerName(), acquiredToken, session);
+                        if (released) notifyLockReleased(uuid);
+                    } catch (SQLException releaseFailure) {
+                        e.addSuppressed(releaseFailure);
+                    }
+                }
+                try {
+                    Thread.sleep(Math.min(100L, config.getLockRetryIntervalMs()));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return HandoffResumeResult.failed("rollback interrupted");
+                }
+            }
+        }
+        return HandoffResumeResult.failed(lastSqlFailure == null
+            ? "target lock was not released before rollback deadline"
+            : "database unavailable during rollback: " + lastSqlFailure.getMessage());
+    }
+
+    /** Remove source-side bookkeeping after the player has actually departed. */
+    public void completeSourceHandoff(UUID uuid) {
+        handoffReleasedVersions.remove(uuid);
+        handoffTransitionPlayers.remove(uuid);
+        activePlayers.remove(uuid);
+        pendingData.remove(uuid);
+        pendingEmptyData.remove(uuid);
+        pendingLoadTimes.remove(uuid);
+        preAppliedVanillaFields.remove(uuid);
+        clearPreloadLockTracking(uuid);
+        playerVersions.remove(uuid);
+        playerFencingTokens.remove(uuid);
+        playerLockSessions.remove(uuid);
+        clearComponentBaseline(uuid);
+        if (dirtyMask != null) dirtyMask.remove(uuid);
+    }
+
+    public boolean isSourceHandoffReleased(UUID uuid) {
+        return handoffReleasedVersions.containsKey(uuid);
+    }
+
+    public PlayerData getPendingPreloadData(UUID uuid) {
+        return pendingData.get(uuid);
+    }
+
+    public boolean hasPendingPreload(UUID uuid) {
+        return pendingData.containsKey(uuid) || pendingEmptyData.contains(uuid);
+    }
+
+    public long getPendingVersion(UUID uuid) {
+        PlayerData data = pendingData.get(uuid);
+        return data != null ? data.getVersion() : playerVersions.getOrDefault(uuid, 0L);
+    }
+
+    public long getPendingFencingToken(UUID uuid) {
+        PlayerData data = pendingData.get(uuid);
+        return data != null ? data.getFencingToken()
+            : playerFencingTokens.getOrDefault(uuid, 0L);
+    }
+
+    public void markPreAppliedVanillaFields(UUID uuid, long mask) {
+        if (mask != 0) preAppliedVanillaFields.put(uuid, mask);
+    }
+
+    public boolean markPendingPreloadLock(UUID uuid, long version, long fencingToken) {
+        String session = playerLockSessions.get(uuid);
+        if (!hasPendingPreload(uuid) || session == null || session.isBlank()
+                || getPendingVersion(uuid) != version
+                || getPendingFencingToken(uuid) != fencingToken
+                || fencingToken <= 0) {
+            return false;
+        }
+        lostPreloadLocks.remove(uuid);
+        preloadLockHolders.add(uuid);
+        return true;
+    }
+
+    public boolean isPendingPreloadLockValid(UUID uuid, long version, long fencingToken) {
+        return preloadLockHolders.contains(uuid)
+            && !lostPreloadLocks.contains(uuid)
+            && getPendingVersion(uuid) == version
+            && getPendingFencingToken(uuid) == fencingToken
+            && playerLockSessions.containsKey(uuid);
+    }
+
+    /** Release a target preload that was never consumed by an actual login. */
+    public boolean discardPendingPreload(UUID uuid, String reason) {
+        return discardPendingPreload(uuid, 0L, null, reason, false);
+    }
+
+    /** Fenced target cleanup tied to one proxy transfer's exact lock session. */
+    public boolean discardPendingPreload(UUID uuid, long expectedFencingToken,
+                                         String expectedSession, String reason) {
+        return discardPendingPreload(
+            uuid, expectedFencingToken, expectedSession, reason, true);
+    }
+
+    private boolean discardPendingPreload(UUID uuid, long expectedFencingToken,
+                                          String expectedSession, String reason,
+                                          boolean strictOwnership) {
+        java.util.concurrent.locks.ReentrantLock ownershipLock = playerSaveLock(uuid);
+        ownershipLock.lock();
+        try {
+            PlayerData data = pendingData.get(uuid);
+            boolean hadPending = data != null || pendingEmptyData.contains(uuid);
+            Long currentToken = playerFencingTokens.get(uuid);
+            if ((currentToken == null || currentToken <= 0) && data != null) {
+                currentToken = data.getFencingToken();
+            }
+            String currentSession = playerLockSessions.get(uuid);
+
+            boolean expectedValid = expectedFencingToken > 0
+                && expectedSession != null && !expectedSession.isBlank();
+            if (strictOwnership && !expectedValid) {
+                // This transfer never acquired a lock. Do not touch state that
+                // may already belong to a newer login for the same UUID.
+                pendingBypass.remove(uuid);
+                return true;
+            }
+
+            long token = expectedValid ? expectedFencingToken
+                : currentToken == null ? 0L : currentToken;
+            String session = expectedValid ? expectedSession : currentSession;
+            boolean localMatches = currentToken != null && currentToken == token
+                && java.util.Objects.equals(currentSession, session);
+
+            if (activePlayers.containsKey(uuid)) {
+                return !localMatches;
+            }
+            if (!hadPending && token <= 0 && (session == null || session.isBlank())) {
+                if (!strictOwnership) clearDiscardedPreloadState(uuid);
+                return true;
+            }
+            if (token <= 0 || session == null || session.isBlank()) {
+                logger.severe("[Preload] Refusing tokenless target preload release for " + uuid
+                    + " (" + reason + ")");
+                return false;
+            }
+
+            try {
+                boolean released = databaseManager.releaseLock(
+                    uuid, config.getServerName(), token, session);
+                if (released) {
+                    if (localMatches) clearDiscardedPreloadState(uuid);
+                    notifyLockReleased(uuid);
+                    return true;
+                }
+
+                com.fastsync.database.DatabaseManager.LockState state =
+                    databaseManager.getLockState(uuid);
+                if (!state.isHeldBy(config.getServerName(), token, session)) {
+                    if (localMatches) clearDiscardedPreloadState(uuid);
+                    return true;
+                }
+                logger.warning("[Preload] Target preload lock is still owned for " + uuid
+                    + " after release attempt (" + reason + ")");
+                return false;
+            } catch (SQLException e) {
+                logger.log(Level.WARNING,
+                    "[Preload] Failed to discard target preload for " + uuid, e);
+                return false;
+            }
+        } finally {
+            ownershipLock.unlock();
+        }
+    }
+
+    private void clearDiscardedPreloadState(UUID uuid) {
+        pendingBypass.remove(uuid);
+        pendingData.remove(uuid);
+        pendingEmptyData.remove(uuid);
+        pendingLoadTimes.remove(uuid);
+        preAppliedVanillaFields.remove(uuid);
+        clearPreloadLockTracking(uuid);
+        playerVersions.remove(uuid);
+        playerFencingTokens.remove(uuid);
+        playerLockSessions.remove(uuid);
+        clearComponentBaseline(uuid);
+        if (dirtyMask != null) dirtyMask.remove(uuid);
+    }
+
+    private void clearPreloadLockTracking(UUID uuid) {
+        preloadLockHolders.remove(uuid);
+        lostPreloadLocks.remove(uuid);
+    }
+
+    private boolean promotePreloadLockToActive(UUID uuid) {
+        activePlayers.put(uuid, true);
+        if (lostPreloadLocks.remove(uuid)) {
+            activePlayers.remove(uuid);
+            preloadLockHolders.remove(uuid);
+            return false;
+        }
+        preloadLockHolders.remove(uuid);
+        return true;
+    }
+
+    /** Release a rollback lock if the source player retires before unfreeze. */
+    public boolean releaseResumedSourceAfterDeparture(
+            UUID uuid, long expectedFencingToken, long deadlineEpochMs) {
+        Long token = playerFencingTokens.get(uuid);
+        String session = playerLockSessions.get(uuid);
+        if (token == null || token != expectedFencingToken
+                || session == null || session.isBlank()) {
+            return false;
+        }
+
+        while (System.currentTimeMillis() < deadlineEpochMs) {
+            try {
+                boolean released = databaseManager.releaseLock(
+                    uuid, config.getServerName(), token, session);
+                if (released) {
+                    completeSourceHandoff(uuid);
+                    notifyLockReleased(uuid);
+                    return true;
+                }
+                com.fastsync.database.DatabaseManager.LockState state =
+                    databaseManager.getLockState(uuid);
+                if (!state.isHeldBy(config.getServerName(), token, session)) {
+                    completeSourceHandoff(uuid);
+                    return true;
+                }
+            } catch (SQLException failure) {
+                logger.log(Level.WARNING,
+                    "[Preload] Failed to release departed source rollback lock for " + uuid,
+                    failure);
+            }
+            try {
+                Thread.sleep(Math.min(100L, config.getLockRetryIntervalMs()));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+
+        // The player is gone, so stop heartbeating this abandoned lock. Keeping
+        // it alive forever would block the player's next login; the exact DB
+        // session remains fenced and will expire naturally.
+        activePlayers.remove(uuid);
+        handoffTransitionPlayers.remove(uuid);
+        return false;
+    }
+
+    public record HandoffSaveResult(boolean success, long committedVersion, String detail) {
+        static HandoffSaveResult success(long version) {
+            return new HandoffSaveResult(true, version, "");
+        }
+        static HandoffSaveResult failed(String detail) {
+            return new HandoffSaveResult(false, 0L, detail);
+        }
+    }
+
+    public record HandoffResumeResult(boolean success, long fencingToken, String detail) {
+        static HandoffResumeResult success(long fencingToken) {
+            return new HandoffResumeResult(true, fencingToken, "");
+        }
+        static HandoffResumeResult failed(String detail) {
+            return new HandoffResumeResult(false, 0L, detail);
         }
     }
 
@@ -1227,6 +1825,8 @@ public class SyncManager {
             activePlayers.remove(uuid);
             pendingData.remove(uuid);
             pendingEmptyData.remove(uuid);
+            preAppliedVanillaFields.remove(uuid);
+            clearPreloadLockTracking(uuid);
             pendingBypass.remove(uuid);
             pendingLoadTimes.remove(uuid);
             Long ft = playerFencingTokens.remove(uuid); String lockSession = playerLockSessions.remove(uuid);
@@ -1268,6 +1868,8 @@ public class SyncManager {
         if (pendingData.containsKey(uuid) || pendingEmptyData.contains(uuid)) {
             pendingData.remove(uuid);
             pendingEmptyData.remove(uuid);
+            preAppliedVanillaFields.remove(uuid);
+            clearPreloadLockTracking(uuid);
             pendingLoadTimes.remove(uuid);
             activePlayers.remove(uuid);
             Long ft = playerFencingTokens.remove(uuid); String lockSession = playerLockSessions.remove(uuid);
@@ -1626,16 +2228,16 @@ public class SyncManager {
      * Only notifies Redis if releaseLock returns true (lock was actually ours
      * and was cleared).
      */
-    private void releaseOwnedLockAndNotify(UUID uuid, Long fencingToken, String lockSessionId, String reason) {
+    private boolean releaseOwnedLockAndNotify(UUID uuid, Long fencingToken, String lockSessionId, String reason) {
         if (fencingToken == null || fencingToken <= 0) {
             logger.warning("[LockRelease] " + reason + " for " + uuid
                 + " has no fencing token; refusing unsafe tokenless release.");
-            return;
+            return false;
         }
         if (lockSessionId == null || lockSessionId.isBlank()) {
             logger.severe("[LockRelease] " + reason + " for " + uuid
                 + " has no lockSessionId; refusing release to avoid clearing another session's lock.");
-            return;
+            return false;
         }
         try {
             boolean released = databaseManager.releaseLock(
@@ -1649,6 +2251,7 @@ public class SyncManager {
                 logger.warning("[LockRelease] " + reason + " for " + uuid
                     + " did not release anything; no Redis RELEASED will be sent.");
             }
+            return released;
         } catch (SQLException | RuntimeException e) {
             // Catch RuntimeException too: releaseLock can throw
             // IllegalArgumentException when a session id is null/blank (defensive
@@ -1656,6 +2259,7 @@ public class SyncManager {
             // skip the surrounding finally / pendingSaveCount decrement.
             logger.log(Level.WARNING, "[LockRelease] Failed to release lock for " + uuid
                 + " (" + reason + ")", e);
+            return false;
         }
     }
 
@@ -2965,12 +3569,14 @@ public class SyncManager {
                 logger.log(Level.SEVERE, "[Heartbeat] Protection mode active — DB has been unreachable"
                     + " for " + HEARTBEAT_FAILURE_THRESHOLD + "+ heartbeat cycles."
                     + " Kicking all active players to prevent data corruption.");
+                lostPreloadLocks.addAll(preloadLockHolders);
+                preloadLockHolders.clear();
                 kickAllActivePlayers();
                 return;
             }
 
             String serverName = config.getServerName();
-            if (activePlayers.isEmpty()) {
+            if (activePlayers.isEmpty() && preloadLockHolders.isEmpty()) {
                 // Reset failure count when no players are online
                 heartbeatFailureCount.set(0);
                 return;
@@ -2980,7 +3586,17 @@ public class SyncManager {
             java.util.Map<UUID, Long> playersToRefresh = new java.util.HashMap<>();
             for (UUID uuid : activePlayers.keySet()) {
                 Long fencingToken = playerFencingTokens.get(uuid);
-                if (fencingToken != null && !quarantinedPlayers.contains(uuid)) {
+                if (fencingToken != null && !quarantinedPlayers.contains(uuid)
+                        && !handoffTransitionPlayers.contains(uuid)) {
+                    playersToRefresh.put(uuid, fencingToken);
+                }
+            }
+            for (UUID uuid : preloadLockHolders) {
+                Long fencingToken = playerFencingTokens.get(uuid);
+                String session = playerLockSessions.get(uuid);
+                if (fencingToken != null && fencingToken > 0
+                        && session != null && !session.isBlank()
+                        && !lostPreloadLocks.contains(uuid)) {
                     playersToRefresh.put(uuid, fencingToken);
                 }
             }
@@ -3040,6 +3656,19 @@ public class SyncManager {
 
             // Handle failed players — quarantine and kick
             for (UUID uuid : failedPlayers) {
+                // An in-flight heartbeat may still carry the old source
+                // session after handoff atomically released it.
+                if (handoffTransitionPlayers.contains(uuid)) {
+                    continue;
+                }
+                if (preloadLockHolders.remove(uuid)) {
+                    lostPreloadLocks.add(uuid);
+                    logger.log(Level.SEVERE, "[Preload] Target preload lock refresh failed for "
+                        + uuid + "; the pending preload will not be admitted.");
+                    if (!activePlayers.containsKey(uuid)) {
+                        continue;
+                    }
+                }
                 Long fencingToken = playerFencingTokens.get(uuid);
                 logger.log(Level.SEVERE, "[Heartbeat] Lock refresh failed for " + uuid
                     + " (ft=" + fencingToken + ") — lock may have been taken by another server!"
@@ -3149,6 +3778,8 @@ public class SyncManager {
         if (loadTime != null && (now - loadTime) > staleThreshold) {
             pendingData.remove(uuid);
             pendingEmptyData.remove(uuid);
+            preAppliedVanillaFields.remove(uuid);
+            clearPreloadLockTracking(uuid);
             boolean wasBypassed = pendingBypass.remove(uuid);
             pendingLoadTimes.remove(uuid);
             // Clean up ALL tracking maps to prevent memory leaks during login storms
@@ -3328,7 +3959,9 @@ public class SyncManager {
         /** Server shutdown / plugin disable — final save, lock released.
          *  Distinct from QUIT so audit logs and snapshot triggers can
          *  differentiate a graceful disconnect from a server stop. */
-        SHUTDOWN("shutdown", true);
+        SHUTDOWN("shutdown", true),
+        /** Proxy-assisted source transition; frozen final save releases the lock. */
+        HANDOFF("handoff", true);
 
         public final String causeName;
         final boolean releaseLock;
@@ -3517,12 +4150,12 @@ public class SyncManager {
 
             long startSer = System.nanoTime();
             java.util.List<com.fastsync.database.DatabaseManager.ComponentWrite> componentWrites =
-                new java.util.ArrayList<>(dirty.size());
+                new java.util.ArrayList<>(dirty.size() * 3);
             int totalCompressedSize = 0;
-            long dirtyBits = 0L;
+            long fieldBits = 0L;
+            long persistedComponentBits = 0L;
 
             for (com.fastsync.sync.dirty.ComponentDirtyMask.Component c : dirty) {
-                String name = c.name();
                 // A selective carrier freezes the entity-thread collection
                 // decision. Re-reading config here is unsafe: a reload between
                 // collect and async persistence could enable an uncollected
@@ -3532,17 +4165,20 @@ public class SyncManager {
                 } else if (!isComponentSyncEnabled(c)) {
                     continue;
                 }
+                persistedComponentBits |= c.storageMask();
+                for (com.fastsync.sync.dirty.SyncField field :
+                        com.fastsync.sync.dirty.SyncField.forComponent(c)) {
+                    byte[] serialized = PlayerDataSerializer.serializeField(field, data);
+                    byte[] compressed = CompressionUtil.wrap(
+                        serialized, config.getCompressionMinSize());
+                    long checksum = DatabaseManager.computeChecksum(serialized);
+                    byte[] fingerprint = DatabaseManager.computeFingerprint(serialized);
 
-                byte[] serialized = PlayerDataSerializer.serializeComponent(name, data);
-                if (serialized == null) continue;  // component has no data
-
-                byte[] compressed = CompressionUtil.wrap(serialized, config.getCompressionMinSize());
-                long checksum = DatabaseManager.computeChecksum(serialized);
-
-                componentWrites.add(new com.fastsync.database.DatabaseManager.ComponentWrite(
-                    name, compressed, checksum));
-                totalCompressedSize += compressed.length;
-                dirtyBits |= c.storageMask();
+                    componentWrites.add(new com.fastsync.database.DatabaseManager.ComponentWrite(
+                        field.name(), compressed, checksum, fingerprint, field.storageMask()));
+                    totalCompressedSize += compressed.length;
+                    fieldBits |= field.storageMask();
+                }
             }
 
             if (componentWrites.isEmpty()) {
@@ -3577,24 +4213,18 @@ public class SyncManager {
                 batchResult = databaseManager.upsertComponentsIfLockHeld(
                     uuid, componentWrites,
                     config.getServerName(), data.getFencingToken(),
-                    playerLockSessions.get(uuid), data.getVersion(), dirtyBits,
+                    playerLockSessions.get(uuid), data.getVersion(), fieldBits,
                     cursor.generation(), cursor.bitmap());
             } else {
-                // Defensive compatibility path for an in-memory session that
-                // predates cursor initialization (e.g. hot reload). Normal
-                // post-login traffic always takes the overload above.
-                java.util.Map<String, byte[]> componentBlobs =
-                    new java.util.HashMap<>(componentWrites.size());
-                java.util.Map<String, Long> componentChecksums =
-                    new java.util.HashMap<>(componentWrites.size());
-                for (com.fastsync.database.DatabaseManager.ComponentWrite write : componentWrites) {
-                    componentBlobs.put(write.name(), write.data());
-                    componentChecksums.put(write.name(), write.checksum());
-                }
+                // Defensive hot-reload path: recover the authoritative cursor
+                // and still use the fingerprint-aware transaction.
+                com.fastsync.database.DatabaseManager.PlayerDataRow row =
+                    databaseManager.loadPlayerDataRow(uuid);
                 batchResult = databaseManager.upsertComponentsIfLockHeld(
-                    uuid, componentBlobs, componentChecksums,
+                    uuid, componentWrites,
                     config.getServerName(), data.getFencingToken(),
-                    playerLockSessions.get(uuid), data.getVersion(), dirtyBits);
+                    playerLockSessions.get(uuid), data.getVersion(), fieldBits,
+                    row.componentGeneration(), row.componentBitmap());
             }
             long dbElapsed = (System.nanoTime() - dbStart) / 1_000_000;
             latencyMonitor.recordSave(dbElapsed);
@@ -3682,18 +4312,20 @@ public class SyncManager {
             data.setVersion(batchResult.newVersion());
             componentCursors.put(uuid,
                 new ComponentCursor(batchResult.generation(), batchResult.componentBitmap()));
+            long writtenBytes = batchResult.writtenBytes();
 
             // Clear dirty flags using the epoch-protected clear. Only components
             // whose epoch still matches the snapshot will be cleared — if a
             // concurrent markDirty bumped an epoch during the DB write, that
             // component stays dirty and the next periodic save will re-serialize
             // and re-write it with the latest state.
-            dirtyMask.clearDirty(uuid, dirtySnapshot, dirtyBits);
+            dirtyMask.clearDirty(uuid, dirtySnapshot, persistedComponentBits);
 
             if (config.isDebug()) {
                 logger.info("Component save " + kind + " for " + uuid + ": "
-                    + componentWrites.size() + " components, "
-                    + totalCompressedSize + " bytes, "
+                    + componentWrites.size() + " fields examined, "
+                    + batchResult.writtenFields() + " written, "
+                    + writtenBytes + "/" + totalCompressedSize + " candidate bytes, "
                     + "ser=" + serElapsed + "ms db=" + dbElapsed + "ms"
                     + " v" + batchResult.oldVersion() + "->v" + batchResult.newVersion()
                     + " bitmap=0x" + Long.toHexString(batchResult.componentBitmap())
@@ -3702,11 +4334,13 @@ public class SyncManager {
 
             // Log operation
             operationLogDelegate.logOperation(uuid, OperationType.SAVE, data.getFencingToken(),
-                batchResult.newVersion(), totalCompressedSize,
-                "Component save " + kind + " (" + componentWrites.size() + " components, gen=" + batchResult.generation() + ")");
+                batchResult.newVersion(), Math.toIntExact(Math.min(Integer.MAX_VALUE, writtenBytes)),
+                "Field save " + kind + " (" + componentWrites.size() + " examined, "
+                    + batchResult.writtenFields() + " written, gen=" + batchResult.generation() + ")");
 
             return ComponentSaveOutcome.success(
-                SaveResult.success(batchResult.oldVersion(), batchResult.newVersion(), totalCompressedSize));
+                SaveResult.success(batchResult.oldVersion(), batchResult.newVersion(),
+                    Math.toIntExact(Math.min(Integer.MAX_VALUE, writtenBytes))));
 
         } catch (java.sql.SQLException e) {
             logger.log(Level.WARNING, "[Component] Save failed (SQL) for " + uuid, e);
@@ -4290,6 +4924,9 @@ public class SyncManager {
         java.util.Set<String> triggers = snapshotTriggerSet;
         if (triggers.isEmpty()) return false;
         if (triggers.contains("always")) return true;
+        if ("handoff".equalsIgnoreCase(saveCause) && triggers.contains("disconnect")) {
+            return true;
+        }
         return saveCause != null && triggers.contains(saveCause.toLowerCase());
     }
 
@@ -4615,10 +5252,10 @@ public class SyncManager {
     static java.util.Set<String> componentNamesForBitmap(long bitmap) throws IOException {
         java.util.Set<String> names = new java.util.HashSet<>();
         long knownMask = 0L;
-        for (com.fastsync.sync.dirty.ComponentDirtyMask.Component component :
-                com.fastsync.sync.dirty.ComponentDirtyMask.Component.values()) {
-            knownMask |= component.storageMask();
-            if ((bitmap & component.storageMask()) != 0) names.add(component.name());
+        for (com.fastsync.sync.dirty.SyncField field :
+                com.fastsync.sync.dirty.SyncField.values()) {
+            knownMask |= field.storageMask();
+            if ((bitmap & field.storageMask()) != 0) names.add(field.name());
         }
         long unknownBits = bitmap & ~knownMask;
         if (unknownBits != 0) {

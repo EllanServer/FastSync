@@ -113,7 +113,7 @@ class DatabaseManagerGreenfieldSchemaTest {
      *       locked_by, locked_at, lock_session_id, last_server, last_updated,
      *       component_bitmap, component_generation</li>
      *   <li>player_component: uuid, component, generation, data, version,
-     *       checksum, updated_at</li>
+     *       checksum, fingerprint, updated_at</li>
      * </ul>
      *
      * <p>Any missing column would cause {@link DatabaseManager#initialize()}
@@ -142,8 +142,8 @@ class DatabaseManagerGreenfieldSchemaTest {
                 + config.getTablePrefix() + "player_component'");
             rs2.next();
             int componentCols = rs2.getInt(1);
-            assertTrue(componentCols >= 7,
-                "player_component must have at least 7 columns (found " + componentCols + ")");
+            assertTrue(componentCols >= 9,
+                "player_component must have at least 9 columns (found " + componentCols + ")");
         }
     }
 }

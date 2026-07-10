@@ -4,6 +4,8 @@ import com.fastsync.FastSync;
 import com.fastsync.api.FastSyncEvents;
 import com.fastsync.config.ConfigManager;
 import com.fastsync.database.DatabaseManager;
+import com.fastsync.database.LockResult;
+import com.fastsync.redis.RedissonManager;
 import com.fastsync.sync.strategy.PdcSyncStrategy;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
@@ -24,6 +26,51 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class SyncManagerApiEventTest {
+
+    @Test
+    void proxyPreloadLockWaitNeverUsesRedisRoundTrip() throws Exception {
+        ConfigManager config = mock(ConfigManager.class);
+        when(config.getLockRetryIntervalMs()).thenReturn(1L);
+        DatabaseManager database = mock(DatabaseManager.class);
+        when(database.acquireLock(any(), any(), any())).thenReturn(LockResult.FAILED);
+        RedissonManager redis = mock(RedissonManager.class);
+        when(redis.isHealthy()).thenReturn(true);
+        SyncManager manager = manager(config, database);
+        setField(manager, "redissonManager", redis);
+        PluginManager pluginManager = mock(PluginManager.class);
+
+        try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getPluginManager).thenReturn(pluginManager);
+            SyncManager.LoadResult result = manager.loadPlayerDataForPreload(
+                UUID.randomUUID(), () -> false, System.currentTimeMillis() + 25L,
+                (token, session) -> {});
+            assertFalse(result.isSuccess());
+        }
+
+        verify(redis, never()).waitForLockRelease(any(), anyLong());
+        verify(database, atLeastOnce()).acquireLock(any(), any(), any());
+    }
+
+    @Test
+    void normalLoginCanStillUseRedisLockNotification() throws Exception {
+        ConfigManager config = mock(ConfigManager.class);
+        when(config.getLockMaxRetries()).thenReturn(1);
+        when(config.getLockRetryIntervalMs()).thenReturn(1L);
+        DatabaseManager database = mock(DatabaseManager.class);
+        when(database.acquireLock(any(), any(), any())).thenReturn(LockResult.FAILED);
+        RedissonManager redis = mock(RedissonManager.class);
+        when(redis.isHealthy()).thenReturn(true);
+        SyncManager manager = manager(config, database);
+        setField(manager, "redissonManager", redis);
+        PluginManager pluginManager = mock(PluginManager.class);
+
+        try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getPluginManager).thenReturn(pluginManager);
+            assertFalse(manager.loadPlayerData(UUID.randomUUID()).isSuccess());
+        }
+
+        verify(redis).waitForLockRelease(any(), eq(1L));
+    }
 
     @Test
     void cancelledPreLoadBypassesDatabaseApplyAndSave() {

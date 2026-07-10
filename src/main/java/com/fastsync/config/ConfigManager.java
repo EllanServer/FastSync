@@ -188,6 +188,15 @@ public class ConfigManager {
     private int redisStreamMaxLen;
     private boolean redisStreamTrimApprox;
 
+    // Proxy-assisted preloading (restart-only transport settings)
+    private boolean preloadEnabled;
+    private String preloadProxyUrl;
+    private String preloadSharedSecret;
+    private boolean preloadAllowInsecureRemote;
+    private long preloadTimeoutMs;
+    private long preloadReconnectDelayMs;
+    private boolean preloadOfflinePlayerDataEnabled;
+
     public ConfigManager(JavaPlugin plugin) {
         this.plugin = plugin;
         this.yaml = SparrowYaml.builder().build();
@@ -357,6 +366,15 @@ public class ConfigManager {
         if (active.productionEnabled != candidate.productionEnabled
                 || active.productionRequireRedis != candidate.productionRequireRedis) {
             changes.add("production.*");
+        }
+        if (active.preloadEnabled != candidate.preloadEnabled
+                || !java.util.Objects.equals(active.preloadProxyUrl, candidate.preloadProxyUrl)
+                || !java.util.Objects.equals(active.preloadSharedSecret, candidate.preloadSharedSecret)
+                || active.preloadAllowInsecureRemote != candidate.preloadAllowInsecureRemote
+                || active.preloadTimeoutMs != candidate.preloadTimeoutMs
+                || active.preloadReconnectDelayMs != candidate.preloadReconnectDelayMs
+                || active.preloadOfflinePlayerDataEnabled != candidate.preloadOfflinePlayerDataEnabled) {
+            changes.add("preload.*");
         }
         return changes;
     }
@@ -899,6 +917,19 @@ public class ConfigManager {
         redisStreamMaxLen = source.getInt("redis.stream-maxlen", 100000);
         redisStreamTrimApprox = source.getBoolean("redis.stream-trim-approx", true);
 
+        // Proxy-assisted preload. Disabled by default because the backend must
+        // share an explicit secret with the proxy before opening the channel.
+        preloadEnabled = source.getBoolean("preload.enabled", false);
+        preloadProxyUrl = source.getString("preload.proxy-url",
+            "ws://127.0.0.1:8765/fastsync/preload").trim();
+        preloadSharedSecret = source.getString("preload.shared-secret", "");
+        preloadAllowInsecureRemote = source.getBoolean("preload.allow-insecure-remote", false);
+        preloadTimeoutMs = source.getLong("preload.timeout-ms", 5000L);
+        preloadReconnectDelayMs = source.getLong("preload.reconnect-delay-ms", 2000L);
+        preloadOfflinePlayerDataEnabled = source.getBoolean(
+            "preload.offline-playerdata.enabled", true);
+        validatePreloadSettings();
+
         validateNumericRanges();
         applyCompressionRuntimeSettings();
     }
@@ -1006,6 +1037,46 @@ public class ConfigManager {
         serializationMaxWrappedBytes = clampWithWarning(
             "serialization.max-wrapped-bytes", serializationMaxWrappedBytes,
             1_024, 64 * 1_024 * 1_024, 5 * (1 << 19));
+    }
+
+    private void validatePreloadSettings() {
+        preloadTimeoutMs = Math.max(1_000L, Math.min(preloadTimeoutMs, 30_000L));
+        preloadReconnectDelayMs = Math.max(500L, Math.min(preloadReconnectDelayMs, 60_000L));
+        long lockBoundMs = Math.max(1_000L, lockTimeout * 1_000L - 5_000L);
+        if (preloadTimeoutMs > lockBoundMs) {
+            logger.warning("[Config] preload.timeout-ms must leave at least five seconds before "
+                + "sync.lock-timeout; reducing it from " + preloadTimeoutMs + "ms to "
+                + lockBoundMs + "ms.");
+            preloadTimeoutMs = lockBoundMs;
+        }
+        if (!preloadEnabled) {
+            return;
+        }
+        if (preloadSharedSecret == null
+                || !preloadSharedSecret.matches("[\\x21-\\x7E]{32,256}")) {
+            throw new RuntimeException(
+                "preload.enabled=true requires preload.shared-secret with 32-256 printable ASCII characters.");
+        }
+        final java.net.URI uri;
+        try {
+            uri = java.net.URI.create(preloadProxyUrl);
+        } catch (IllegalArgumentException e) {
+            throw new RuntimeException("Invalid preload.proxy-url: " + preloadProxyUrl, e);
+        }
+        String scheme = uri.getScheme();
+        if (!"ws".equalsIgnoreCase(scheme) && !"wss".equalsIgnoreCase(scheme)) {
+            throw new RuntimeException("preload.proxy-url must use ws:// or wss://");
+        }
+        if (uri.getHost() == null || uri.getHost().isBlank()) {
+            throw new RuntimeException("preload.proxy-url must include a host");
+        }
+        if ("ws".equalsIgnoreCase(scheme)
+                && !isLoopbackHost(uri.getHost())
+                && !preloadAllowInsecureRemote) {
+            throw new RuntimeException(
+                "Refusing plaintext preload WebSocket to remote host '" + uri.getHost()
+                    + "'. Use wss:// or set preload.allow-insecure-remote=true only on a trusted network.");
+        }
     }
 
     private int clampWithWarning(String key, int value, int min, int max, int fallback) {
@@ -1171,6 +1242,14 @@ public class ConfigManager {
     public boolean isStreamsEnabled() { return streamsEnabled; }
     public int getRedisStreamMaxLen() { return redisStreamMaxLen; }
     public boolean isRedisStreamTrimApprox() { return redisStreamTrimApprox; }
+
+    public boolean isPreloadEnabled() { return preloadEnabled; }
+    public String getPreloadProxyUrl() { return preloadProxyUrl; }
+    public String getPreloadSharedSecret() { return preloadSharedSecret; }
+    public boolean isPreloadAllowInsecureRemote() { return preloadAllowInsecureRemote; }
+    public long getPreloadTimeoutMs() { return preloadTimeoutMs; }
+    public long getPreloadReconnectDelayMs() { return preloadReconnectDelayMs; }
+    public boolean isPreloadOfflinePlayerDataEnabled() { return preloadOfflinePlayerDataEnabled; }
 
     // ==================== Internal config access abstraction ====================
 

@@ -2,6 +2,7 @@ package com.fastsync.chaos;
 
 import com.fastsync.config.ConfigManager;
 import com.fastsync.database.DatabaseManager;
+import com.fastsync.sync.dirty.SyncField;
 import com.fastsync.testutil.TestConfigBuilder;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -16,6 +17,7 @@ import org.testcontainers.utility.DockerImageName;
 import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.List;
 import java.util.Random;
 import java.util.UUID;
 import java.util.logging.Logger;
@@ -126,6 +128,57 @@ class DatabaseComponentChaosTest {
             "Version should increment by 1");
         assertEquals(1L, result.componentBitmap(),
             "Bitmap should have INVENTORY bit set");
+    }
+
+    @Test
+    void identicalFieldFingerprintSkipsRowWriteAndGlobalVersionBump() throws SQLException {
+        UUID uuid = UUID.randomUUID();
+        String server = "server-A";
+        var lock = databaseManager.acquireLock(uuid, server, "fingerprint-session");
+        assertTrue(lock.acquired());
+
+        long mask = SyncField.HEALTH.storageMask();
+        byte[] firstPayload = new byte[]{1, 2, 3};
+        var firstWrite = new DatabaseManager.ComponentWrite(
+            SyncField.HEALTH.name(), firstPayload,
+            DatabaseManager.computeChecksum(firstPayload),
+            DatabaseManager.computeFingerprint(firstPayload), mask);
+        var first = databaseManager.upsertComponentsIfLockHeld(
+            uuid, List.of(firstWrite), server, lock.fencingToken(),
+            "fingerprint-session", 0L, mask, 0L, 0L);
+        assertTrue(first.success());
+        assertEquals(1L, first.newVersion());
+        assertEquals(1, first.writtenFields());
+
+        var unchanged = databaseManager.upsertComponentsIfLockHeld(
+            uuid, List.of(firstWrite), server, lock.fencingToken(),
+            "fingerprint-session", first.newVersion(), mask,
+            first.generation(), first.componentBitmap());
+        assertTrue(unchanged.success());
+        assertEquals(first.newVersion(), unchanged.newVersion(),
+            "a fingerprint hit must not advance the authoritative version");
+        assertEquals(0, unchanged.writtenFields());
+        assertEquals(0L, unchanged.writtenBytes());
+        var storedAfterHit = databaseManager.loadComponentsWithGeneration(
+            uuid, java.util.Set.of(SyncField.HEALTH.name()), first.generation());
+        assertEquals(1L, storedAfterHit.get(SyncField.HEALTH.name()).version(),
+            "a fingerprint hit must not rewrite the field row");
+
+        byte[] changedPayload = new byte[]{1, 2, 4};
+        var changedWrite = new DatabaseManager.ComponentWrite(
+            SyncField.HEALTH.name(), changedPayload,
+            DatabaseManager.computeChecksum(changedPayload),
+            DatabaseManager.computeFingerprint(changedPayload), mask);
+        var changed = databaseManager.upsertComponentsIfLockHeld(
+            uuid, List.of(changedWrite), server, lock.fencingToken(),
+            "fingerprint-session", unchanged.newVersion(), mask,
+            unchanged.generation(), unchanged.componentBitmap());
+        assertTrue(changed.success());
+        assertEquals(unchanged.newVersion() + 1, changed.newVersion());
+        assertEquals(1, changed.writtenFields());
+        var storedAfterChange = databaseManager.loadComponentsWithGeneration(
+            uuid, java.util.Set.of(SyncField.HEALTH.name()), changed.generation());
+        assertEquals(2L, storedAfterChange.get(SyncField.HEALTH.name()).version());
     }
 
     @Test

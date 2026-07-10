@@ -61,6 +61,8 @@ public class FastSync extends JavaPlugin implements CommandExecutor, TabComplete
     private ConfigManager configManager;
     private DatabaseManager databaseManager;
     private SyncManager syncManager;
+    private com.fastsync.preload.PreloadCoordinator preloadCoordinator;
+    private com.fastsync.preload.PreloadWebSocketClient preloadClient;
 
     private static FastSync instance;
 
@@ -209,9 +211,34 @@ public class FastSync extends JavaPlugin implements CommandExecutor, TabComplete
             this, com.fastsync.messaging.HandoffMessageListener.CHANNEL);
         getLogger().info("Registered fastsync:handoff plugin messaging channel (optional: for Velocity proxy integration)");
 
+        // Optional proxy-assisted preload. Failure never disables the main
+        // plugin: normal fenced login synchronization remains fully functional.
+        if (configManager.isPreloadEnabled()) {
+            try {
+                com.fastsync.preload.OfflinePlayerDataWriter writer =
+                    com.fastsync.preload.OfflinePlayerDataWriter.forPrimaryWorld(getLogger());
+                preloadCoordinator = new com.fastsync.preload.PreloadCoordinator(
+                    this, configManager, syncManager, writer);
+                preloadClient = new com.fastsync.preload.PreloadWebSocketClient(
+                    configManager, preloadCoordinator, getLogger());
+                preloadClient.start();
+                getServer().getPluginManager().registerEvents(
+                    new com.fastsync.listeners.PreloadFreezeListener(preloadCoordinator), this);
+                getLogger().info("Proxy-assisted preload enabled; normal login sync remains the fallback.");
+            } catch (RuntimeException preloadFailure) {
+                getLogger().log(Level.SEVERE,
+                    "Failed to initialize proxy preload; continuing with normal synchronization.",
+                    preloadFailure);
+                if (preloadClient != null) preloadClient.close();
+                if (preloadCoordinator != null) preloadCoordinator.close();
+                preloadClient = null;
+                preloadCoordinator = null;
+            }
+        }
+
         // Register listeners
         getServer().getPluginManager().registerEvents(
-            new PlayerListener(this, syncManager), this);
+            new PlayerListener(this, syncManager, preloadCoordinator), this);
         getServer().getPluginManager().registerEvents(
             new com.fastsync.listeners.DataListener(syncManager, configManager), this);
 
@@ -252,6 +279,15 @@ public class FastSync extends JavaPlugin implements CommandExecutor, TabComplete
 
     @Override
     public void onDisable() {
+        if (preloadClient != null) {
+            preloadClient.close();
+            preloadClient = null;
+        }
+        if (preloadCoordinator != null) {
+            preloadCoordinator.close();
+            preloadCoordinator = null;
+        }
+
         // P0 (round 15): close the online-save gate FIRST. Any periodic/death/
         // world_save task that fires during the shutdown-save window must be
         // rejected by savePlayerAsync, otherwise it could collect a stale

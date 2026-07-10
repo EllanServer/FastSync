@@ -385,6 +385,9 @@ class SyncManagerRound15Test {
     void configReloadCannotPersistUncollectedSubsetComponents() throws Exception {
         UUID uuid = UUID.randomUUID();
         long foodBit = com.fastsync.sync.dirty.ComponentDirtyMask.Component.FOOD.storageMask();
+        long foodFieldBits = com.fastsync.sync.dirty.SyncField.FOOD_LEVEL.storageMask()
+            | com.fastsync.sync.dirty.SyncField.SATURATION.storageMask()
+            | com.fastsync.sync.dirty.SyncField.EXHAUSTION.storageMask();
 
         PlayerData partial = PlayerData.forComponentSubset();
         partial.setVersion(3L);
@@ -415,19 +418,25 @@ class SyncManagerRound15Test {
         ConcurrentHashMap<UUID, String> sessions = getField("playerLockSessions");
         sessions.put(uuid, "reload-session");
 
+        when(databaseManager.loadPlayerDataRow(uuid)).thenReturn(
+            new DatabaseManager.PlayerDataRow(new byte[]{1}, 3L, 0L, 5L, 0L, 2L));
         when(databaseManager.upsertComponentsIfLockHeld(
-                eq(uuid), anyMap(), anyMap(), eq("test-server"), eq(5L),
-                eq("reload-session"), eq(3L), eq(foodBit)))
-            .thenReturn(DatabaseManager.ComponentBatchResult.success(3L, 4L, foodBit, 2L));
+                eq(uuid), anyList(), eq("test-server"), eq(5L),
+                eq("reload-session"), eq(3L), eq(foodFieldBits), eq(2L), eq(0L)))
+            .thenReturn(DatabaseManager.ComponentBatchResult.success(
+                3L, 4L, foodFieldBits, 2L));
 
         SyncManager.SaveResult result = invokePersistCollectedData(
             uuid, partial, SyncManager.SaveKind.PERIODIC, snapshot);
 
         assertTrue(result.success());
         verify(databaseManager).upsertComponentsIfLockHeld(
-            eq(uuid), argThat(map -> map.keySet().equals(java.util.Set.of("FOOD"))),
-            argThat(map -> map.keySet().equals(java.util.Set.of("FOOD"))),
-            eq("test-server"), eq(5L), eq("reload-session"), eq(3L), eq(foodBit));
+            eq(uuid), argThat((java.util.List<DatabaseManager.ComponentWrite> writes) ->
+                writes.stream().map(DatabaseManager.ComponentWrite::name)
+                    .collect(java.util.stream.Collectors.toSet())
+                    .equals(java.util.Set.of("FOOD_LEVEL", "SATURATION", "EXHAUSTION"))),
+            eq("test-server"), eq(5L), eq("reload-session"), eq(3L),
+            eq(foodFieldBits), eq(2L), eq(0L));
         verify(dirtyMask).clearDirty(uuid, snapshot, foodBit);
     }
 
@@ -500,7 +509,7 @@ class SyncManagerRound15Test {
         when(dirtyMask.isAnyDirty(uuid)).thenReturn(true);
         // Provide a non-empty dirty snapshot.
         java.util.Set<com.fastsync.sync.dirty.ComponentDirtyMask.Component> dirtySet =
-            java.util.Set.of(com.fastsync.sync.dirty.ComponentDirtyMask.Component.INVENTORY);
+            java.util.Set.of(com.fastsync.sync.dirty.ComponentDirtyMask.Component.VITALS);
         com.fastsync.sync.dirty.ComponentDirtyMask.DirtySnapshot snapshot =
             mock(com.fastsync.sync.dirty.ComponentDirtyMask.DirtySnapshot.class);
         when(snapshot.isEmpty()).thenReturn(false);
@@ -512,7 +521,7 @@ class SyncManagerRound15Test {
         baseline.add(uuid);
 
         // Stub config for component sync enabled.
-        when(config.isSyncInventory()).thenReturn(true);
+        when(config.isSyncHealth()).thenReturn(true);
         when(config.getComponentBatchSize()).thenReturn(10);
 
         // Stub databaseManager.upsertComponentsIfLockHeld to return
@@ -521,9 +530,11 @@ class SyncManagerRound15Test {
             DatabaseManager.ComponentBatchResult.rejected(
                 "stale collected version", DatabaseManager.ComponentRejectReason.STALE_VERSION,
                 4L, 0x5L, 7L);
+        when(databaseManager.loadPlayerDataRow(uuid)).thenReturn(
+            new DatabaseManager.PlayerDataRow(new byte[]{1}, 3L, 0L, 5L, 0L, 7L));
         when(databaseManager.upsertComponentsIfLockHeld(
-                any(UUID.class), anyMap(), anyMap(), any(String.class), anyLong(),
-                any(String.class), anyLong(), anyLong()))
+                any(UUID.class), anyList(), any(String.class), anyLong(),
+                any(String.class), anyLong(), anyLong(), anyLong(), anyLong()))
             .thenReturn(rejected);
 
         // Stub playerLockSessions.
@@ -604,9 +615,11 @@ class SyncManagerRound15Test {
         DatabaseManager.ComponentBatchResult rejected =
             DatabaseManager.ComponentBatchResult.rejected(
                 "lock_session_id mismatch", DatabaseManager.ComponentRejectReason.SESSION_MISMATCH);
+        when(databaseManager.loadPlayerDataRow(uuid)).thenReturn(
+            new DatabaseManager.PlayerDataRow(new byte[]{1}, 3L, 0L, 5L, 0L, 0L));
         when(databaseManager.upsertComponentsIfLockHeld(
-                any(UUID.class), anyMap(), anyMap(), any(String.class), anyLong(),
-                any(String.class), anyLong(), anyLong()))
+                any(UUID.class), anyList(), any(String.class), anyLong(),
+                any(String.class), anyLong(), anyLong(), anyLong(), anyLong()))
             .thenReturn(rejected);
 
         ConcurrentHashMap<UUID, String> sessions = getField("playerLockSessions");

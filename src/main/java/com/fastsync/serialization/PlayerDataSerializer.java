@@ -1,12 +1,17 @@
 package com.fastsync.serialization;
 
 import com.fastsync.data.PlayerData;
+import com.fastsync.sync.dirty.SyncField;
 import net.momirealms.sparrow.nbt.ByteArrayTag;
 import net.momirealms.sparrow.nbt.ByteTag;
 import net.momirealms.sparrow.nbt.CompoundTag;
+import net.momirealms.sparrow.nbt.DoubleTag;
+import net.momirealms.sparrow.nbt.FloatTag;
 import net.momirealms.sparrow.nbt.IntTag;
 import net.momirealms.sparrow.nbt.ListTag;
+import net.momirealms.sparrow.nbt.LongTag;
 import net.momirealms.sparrow.nbt.NBT;
+import net.momirealms.sparrow.nbt.StringTag;
 import net.momirealms.sparrow.nbt.Tag;
 import org.bukkit.GameMode;
 import org.bukkit.NamespacedKey;
@@ -424,6 +429,338 @@ public class PlayerDataSerializer {
     }
 
     // ==================== Phase 2: Per-Component Serialization ====================
+
+    /** Serialize one independently fingerprinted player field as binary NBT. */
+    public static byte[] serializeField(SyncField field, PlayerData data) throws IOException {
+        CompoundTag value = NBT.createCompound();
+        switch (field) {
+            case INVENTORY -> value.putByteArray("value",
+                ItemStackCompat.serializeItems(requireItems(data.getInventory(), field)));
+            case ARMOR -> value.putByteArray("value",
+                ItemStackCompat.serializeItems(requireItems(data.getArmor(), field)));
+            case OFFHAND -> {
+                if (ItemStackCompat.isEmpty(data.getOffhand())) {
+                    value.putByte("state", (byte) 0);
+                } else {
+                    value.putByte("state", (byte) 1);
+                    value.putByteArray("value", ItemStackCompat.serialize(data.getOffhand()));
+                }
+            }
+            case ENDER_CHEST -> value.putByteArray("value",
+                ItemStackCompat.serializeItems(requireItems(data.getEnderChest(), field)));
+            case HEALTH -> value.putDouble("value", data.getHealth());
+            case MAX_HEALTH -> value.putDouble("value", data.getMaxHealth());
+            case FOOD_LEVEL -> value.putInt("value", data.getFoodLevel());
+            case SATURATION -> value.putFloat("value", data.getSaturation());
+            case EXHAUSTION -> value.putFloat("value", data.getExhaustion());
+            case EXP_LEVEL -> value.putInt("value", data.getExpLevel());
+            case EXP_PROGRESS -> value.putFloat("value", data.getExpProgress());
+            case TOTAL_EXPERIENCE -> value.putInt("value", data.getTotalExperience());
+            case POTION_EFFECTS -> {
+                ListTag list = NBT.createList();
+                java.util.List<PlayerData.PotionEffectData> effects =
+                    new java.util.ArrayList<>(requireCollection(data.getPotionEffects(), field));
+                effects.sort(java.util.Comparator
+                    .comparing(PlayerData.PotionEffectData::getTypeKey)
+                    .thenComparingInt(PlayerData.PotionEffectData::getDuration)
+                    .thenComparingInt(PlayerData.PotionEffectData::getAmplifier)
+                    .thenComparing(PlayerData.PotionEffectData::isAmbient)
+                    .thenComparing(PlayerData.PotionEffectData::isParticles)
+                    .thenComparing(PlayerData.PotionEffectData::isIcon));
+                for (PlayerData.PotionEffectData effect : effects) {
+                    CompoundTag tag = NBT.createCompound();
+                    tag.putString("type", effect.getTypeKey());
+                    tag.putInt("duration", effect.getDuration());
+                    tag.putInt("amplifier", effect.getAmplifier());
+                    byte flags = 0;
+                    if (effect.isAmbient()) flags |= 0x01;
+                    if (effect.isParticles()) flags |= 0x02;
+                    if (effect.isIcon()) flags |= 0x04;
+                    tag.putByte("flags", flags);
+                    list.add(tag);
+                }
+                value.put("value", list);
+            }
+            case GAME_MODE -> value.putString("value",
+                data.getGameMode() != null ? data.getGameMode().name() : "SURVIVAL");
+            case FIRE_TICKS -> value.putInt("value", data.getFireTicks());
+            case REMAINING_AIR -> value.putInt("value", data.getRemainingAir());
+            case MAXIMUM_AIR -> value.putInt("value", data.getMaximumAir());
+            case FLYING -> value.putBoolean("value", data.isFlying());
+            case ALLOW_FLIGHT -> value.putBoolean("value", data.isAllowFlight());
+            case ADVANCEMENTS -> {
+                CompoundTag all = NBT.createCompound();
+                for (var entry : new java.util.TreeMap<>(
+                        requireMap(data.getAdvancements(), field)).entrySet()) {
+                    CompoundTag criteria = NBT.createCompound();
+                    for (var criterion : new java.util.TreeMap<>(entry.getValue()).entrySet()) {
+                        criteria.putLong(criterion.getKey(), criterion.getValue());
+                    }
+                    all.put(entry.getKey(), criteria);
+                }
+                value.put("value", all);
+            }
+            case STATISTICS -> {
+                CompoundTag all = NBT.createCompound();
+                for (var category : new java.util.TreeMap<>(
+                        requireMap(data.getStatistics(), field)).entrySet()) {
+                    CompoundTag stats = NBT.createCompound();
+                    for (var statistic : new java.util.TreeMap<>(category.getValue()).entrySet()) {
+                        stats.putInt(statistic.getKey(), statistic.getValue());
+                    }
+                    all.put(category.getKey(), stats);
+                }
+                value.put("value", all);
+            }
+            case ATTRIBUTES -> {
+                ListTag list = NBT.createList();
+                java.util.List<PlayerData.AttributeData> attributes =
+                    new java.util.ArrayList<>(requireCollection(data.getAttributes(), field));
+                attributes.sort(java.util.Comparator
+                    .comparing(PlayerData.AttributeData::getAttributeKey)
+                    .thenComparingDouble(PlayerData.AttributeData::getBaseValue));
+                for (PlayerData.AttributeData attribute : attributes) {
+                    CompoundTag tag = NBT.createCompound();
+                    tag.putString("key", attribute.getAttributeKey());
+                    tag.putDouble("base", attribute.getBaseValue());
+                    list.add(tag);
+                }
+                value.put("value", list);
+            }
+            case PDC -> {
+                CompoundTag all = NBT.createCompound();
+                for (var entry : new java.util.TreeMap<>(
+                        requireMap(data.getPersistentDataContainer(), field)).entrySet()) {
+                    all.putByteArray(entry.getKey(), entry.getValue());
+                }
+                value.put("value", all);
+            }
+            case WORLD_NAME -> value.putString("value", requireString(data.getWorldName(), field));
+            case WORLD_UUID -> value.putString("value",
+                data.getWorldUuid() == null ? "" : data.getWorldUuid());
+            case LOCATION_X -> value.putDouble("value", data.getX());
+            case LOCATION_Y -> value.putDouble("value", data.getY());
+            case LOCATION_Z -> value.putDouble("value", data.getZ());
+            case LOCATION_YAW -> value.putFloat("value", data.getYaw());
+            case LOCATION_PITCH -> value.putFloat("value", data.getPitch());
+        }
+
+        CompoundTag root = NBT.createCompound();
+        root.putInt(FORMAT_KEY, FORMAT_BULK_ITEM_ARRAYS);
+        root.put(field.name(), value);
+        return NBT.toBytes(root);
+    }
+
+    /** Verify and merge one independently stored field into a full baseline. */
+    public static void deserializeField(SyncField field, byte[] bytes, PlayerData data)
+            throws IOException {
+        if (bytes == null || bytes.length == 0) {
+            throw new IOException("Empty field payload for '" + field.name() + "'");
+        }
+        CompoundTag root = NBT.fromBytes(bytes);
+        if (root == null) throw new IOException("Invalid NBT root for field '" + field.name() + "'");
+        requireCurrentFormat(root, "field '" + field.name() + "'");
+        if (!(root.get(field.name()) instanceof CompoundTag value)) {
+            throw new IOException("Field payload missing compound root '" + field.name() + "'");
+        }
+
+        switch (field) {
+            case INVENTORY -> data.setInventory(readRequiredBulkItems(value, field));
+            case ARMOR -> data.setArmor(readRequiredBulkItems(value, field));
+            case OFFHAND -> {
+                byte state = requireState(value, "state");
+                data.setOffhand(state == 1 ? readRequiredSingleItem(value, field) : null);
+            }
+            case ENDER_CHEST -> data.setEnderChest(readRequiredBulkItems(value, field));
+            case HEALTH -> data.setHealth(readRequiredDouble(value, field));
+            case MAX_HEALTH -> data.setMaxHealth(readRequiredDouble(value, field));
+            case FOOD_LEVEL -> data.setFoodLevel(readRequiredInt(value, field));
+            case SATURATION -> data.setSaturation(readRequiredFloat(value, field));
+            case EXHAUSTION -> data.setExhaustion(readRequiredFloat(value, field));
+            case EXP_LEVEL -> data.setExpLevel(readRequiredInt(value, field));
+            case EXP_PROGRESS -> data.setExpProgress(readRequiredFloat(value, field));
+            case TOTAL_EXPERIENCE -> data.setTotalExperience(readRequiredInt(value, field));
+            case POTION_EFFECTS -> {
+                if (!(value.get("value") instanceof ListTag list)) {
+                    throw missingFieldValue(field);
+                }
+                java.util.List<PlayerData.PotionEffectData> effects = new java.util.ArrayList<>();
+                for (int i = 0; i < list.size(); i++) {
+                    if (!(list.get(i) instanceof CompoundTag effect)) {
+                        throw new IOException("Invalid potion effect entry in field '" + field.name() + "'");
+                    }
+                    requireTag(effect, "type", StringTag.class, field);
+                    requireTag(effect, "duration", IntTag.class, field);
+                    requireTag(effect, "amplifier", IntTag.class, field);
+                    requireTag(effect, "flags", ByteTag.class, field);
+                    byte flags = effect.getByte("flags");
+                    effects.add(new PlayerData.PotionEffectData(
+                        effect.getString("type"), effect.getInt("duration"),
+                        effect.getInt("amplifier"), (flags & 0x01) != 0,
+                        (flags & 0x02) != 0, (flags & 0x04) != 0));
+                }
+                data.setPotionEffects(effects);
+            }
+            case GAME_MODE -> {
+                String name = readRequiredString(value, field);
+                try {
+                    data.setGameMode(GameMode.valueOf(name));
+                } catch (IllegalArgumentException invalid) {
+                    throw new IOException("Unknown game mode '" + name + "' in field payload", invalid);
+                }
+            }
+            case FIRE_TICKS -> data.setFireTicks(readRequiredInt(value, field));
+            case REMAINING_AIR -> data.setRemainingAir(readRequiredInt(value, field));
+            case MAXIMUM_AIR -> data.setMaximumAir(readRequiredInt(value, field));
+            case FLYING -> data.setFlying(readRequiredBoolean(value, field));
+            case ALLOW_FLIGHT -> data.setAllowFlight(readRequiredBoolean(value, field));
+            case ADVANCEMENTS -> {
+                CompoundTag all = readRequiredCompound(value, field);
+                java.util.Map<String, java.util.Map<String, Long>> advancements = new java.util.HashMap<>();
+                for (String key : all.keySet()) {
+                    if (!(all.get(key) instanceof CompoundTag criteria)) {
+                        throw new IOException("Invalid advancement entry '" + key + "'");
+                    }
+                    java.util.Map<String, Long> granted = new java.util.HashMap<>();
+                    for (String criterion : criteria.keySet()) {
+                        requireTag(criteria, criterion, LongTag.class, field);
+                        granted.put(criterion, criteria.getLong(criterion));
+                    }
+                    advancements.put(key, granted);
+                }
+                data.setAdvancements(advancements);
+            }
+            case STATISTICS -> {
+                CompoundTag all = readRequiredCompound(value, field);
+                java.util.Map<String, java.util.Map<String, Integer>> statistics = new java.util.HashMap<>();
+                for (String category : all.keySet()) {
+                    if (!(all.get(category) instanceof CompoundTag stats)) {
+                        throw new IOException("Invalid statistic category '" + category + "'");
+                    }
+                    java.util.Map<String, Integer> entries = new java.util.HashMap<>();
+                    for (String statistic : stats.keySet()) {
+                        requireTag(stats, statistic, IntTag.class, field);
+                        entries.put(statistic, stats.getInt(statistic));
+                    }
+                    statistics.put(category, entries);
+                }
+                data.setStatistics(statistics);
+            }
+            case ATTRIBUTES -> {
+                if (!(value.get("value") instanceof ListTag list)) throw missingFieldValue(field);
+                java.util.List<PlayerData.AttributeData> attributes = new java.util.ArrayList<>();
+                for (int i = 0; i < list.size(); i++) {
+                    if (!(list.get(i) instanceof CompoundTag attribute)) {
+                        throw new IOException("Invalid attribute entry in field payload");
+                    }
+                    requireTag(attribute, "key", StringTag.class, field);
+                    requireTag(attribute, "base", DoubleTag.class, field);
+                    attributes.add(new PlayerData.AttributeData(
+                        attribute.getString("key"), attribute.getDouble("base")));
+                }
+                data.setAttributes(attributes);
+            }
+            case PDC -> {
+                CompoundTag all = readRequiredCompound(value, field);
+                java.util.Map<String, byte[]> pdc = new java.util.HashMap<>();
+                for (String key : all.keySet()) {
+                    requireTag(all, key, ByteArrayTag.class, field);
+                    pdc.put(key, all.getByteArray(key));
+                }
+                data.setPersistentDataContainer(pdc);
+            }
+            case WORLD_NAME -> data.setWorldName(readRequiredString(value, field));
+            case WORLD_UUID -> data.setWorldUuid(readRequiredString(value, field));
+            case LOCATION_X -> data.setX(readRequiredDouble(value, field));
+            case LOCATION_Y -> data.setY(readRequiredDouble(value, field));
+            case LOCATION_Z -> data.setZ(readRequiredDouble(value, field));
+            case LOCATION_YAW -> data.setYaw(readRequiredFloat(value, field));
+            case LOCATION_PITCH -> data.setPitch(readRequiredFloat(value, field));
+        }
+    }
+
+    private static ItemStack[] requireItems(ItemStack[] value, SyncField field) throws IOException {
+        if (value == null) throw missingFieldValue(field);
+        return value;
+    }
+
+    private static <T> java.util.Collection<T> requireCollection(
+            java.util.Collection<T> value, SyncField field) throws IOException {
+        if (value == null) throw missingFieldValue(field);
+        return value;
+    }
+
+    private static <K, V> java.util.Map<K, V> requireMap(
+            java.util.Map<K, V> value, SyncField field) throws IOException {
+        if (value == null) throw missingFieldValue(field);
+        return value;
+    }
+
+    private static String requireString(String value, SyncField field) throws IOException {
+        if (value == null) throw missingFieldValue(field);
+        return value;
+    }
+
+    private static void requireValue(CompoundTag value, SyncField field) throws IOException {
+        if (value.get("value") == null) throw missingFieldValue(field);
+    }
+
+    private static void requireTag(CompoundTag value, String key,
+            Class<? extends Tag> expectedType, SyncField field) throws IOException {
+        Tag actual = value.get(key);
+        if (!expectedType.isInstance(actual)) {
+            throw new IOException("Field '" + field.name() + "' key '" + key
+                + "' expected " + expectedType.getSimpleName() + " but found "
+                + (actual == null ? "nothing" : actual.getClass().getSimpleName()));
+        }
+    }
+
+    private static IOException missingFieldValue(SyncField field) {
+        return new IOException("Field payload missing required value for '" + field.name() + "'");
+    }
+
+    private static ItemStack[] readRequiredBulkItems(CompoundTag value, SyncField field)
+            throws IOException {
+        requireValue(value, field);
+        return readBulkItems(value, "value");
+    }
+
+    private static ItemStack readRequiredSingleItem(CompoundTag value, SyncField field)
+            throws IOException {
+        requireValue(value, field);
+        return readSingleItem(value, "value");
+    }
+
+    private static int readRequiredInt(CompoundTag value, SyncField field) throws IOException {
+        requireTag(value, "value", IntTag.class, field);
+        return value.getInt("value");
+    }
+
+    private static float readRequiredFloat(CompoundTag value, SyncField field) throws IOException {
+        requireTag(value, "value", FloatTag.class, field);
+        return value.getFloat("value");
+    }
+
+    private static double readRequiredDouble(CompoundTag value, SyncField field) throws IOException {
+        requireTag(value, "value", DoubleTag.class, field);
+        return value.getDouble("value");
+    }
+
+    private static boolean readRequiredBoolean(CompoundTag value, SyncField field) throws IOException {
+        requireTag(value, "value", ByteTag.class, field);
+        return value.getBoolean("value");
+    }
+
+    private static String readRequiredString(CompoundTag value, SyncField field) throws IOException {
+        requireTag(value, "value", StringTag.class, field);
+        return value.getString("value");
+    }
+
+    private static CompoundTag readRequiredCompound(CompoundTag value, SyncField field)
+            throws IOException {
+        if (!(value.get("value") instanceof CompoundTag compound)) throw missingFieldValue(field);
+        return compound;
+    }
 
     /**
      * Serialize a single component to a standalone NBT byte[].

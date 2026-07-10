@@ -1,6 +1,7 @@
 package com.fastsync.sync;
 
 import com.fastsync.database.DatabaseManager;
+import com.fastsync.sync.dirty.SyncField;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -17,9 +18,11 @@ class SyncManagerComponentOverlayTest {
 
     @Test
     void persistedBitmapUsesStableIdsAndRejectsUnknownBits() throws IOException {
-        long bitmap = com.fastsync.sync.dirty.ComponentDirtyMask.Component.INVENTORY.storageMask()
-            | com.fastsync.sync.dirty.ComponentDirtyMask.Component.PDC.storageMask();
-        assertEquals(Set.of("INVENTORY", "PDC"), SyncManager.componentNamesForBitmap(bitmap));
+        long bitmap = SyncField.INVENTORY.storageMask()
+            | SyncField.ARMOR.storageMask()
+            | SyncField.PDC.storageMask();
+        assertEquals(Set.of("INVENTORY", "ARMOR", "PDC"),
+            SyncManager.componentNamesForBitmap(bitmap));
 
         IOException error = assertThrows(IOException.class,
             () -> SyncManager.componentNamesForBitmap(1L << 40));

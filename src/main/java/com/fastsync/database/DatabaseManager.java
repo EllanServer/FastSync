@@ -55,7 +55,7 @@ public class DatabaseManager implements DatabaseBackend {
     private static final Field<String> LAST_SERVER_FIELD = field(name("last_server"), String.class);
     private static final Field<Long> LAST_UPDATED_FIELD = field(name("last_updated"), Long.class);
 
-    // Phase 2: per-component storage fields (table: fastsync_player_component)
+    // Field-granular storage fields (table name retained for operational continuity).
     private static final Field<String> COMPONENT_NAME_FIELD = field(name("component"), String.class);
     private static final Field<Long> COMPONENT_BITMAP_FIELD = field(name("component_bitmap"), Long.class);
     private static final Field<Long> COMPONENT_GENERATION_FIELD = field(name("component_generation"), Long.class);
@@ -82,12 +82,12 @@ public class DatabaseManager implements DatabaseBackend {
     }
 
     /**
-     * Required storage generation for this build. Generation 3 retains the v2
-     * SQL layout but switches player/item payloads to the non-compatible bulk
-     * Paper NBT format. The hard version gate prevents mixed serializers from
-     * silently interpreting inventory data with the wrong representation.
+     * Required storage generation for this build. Generation 4 changes
+     * incremental rows from grouped components to independently fingerprinted
+     * fields. Automatic migration is intentionally disabled: mixed bitmap
+     * meanings must never be interpreted as current data.
      */
-    private static final int REQUIRED_SCHEMA_VERSION = 3;
+    private static final int REQUIRED_SCHEMA_VERSION = 4;
     private static final long MYSQL_PACKET_HEADROOM_BYTES = 64L * 1024L;
 
     private final Logger logger;
@@ -371,12 +371,9 @@ public class DatabaseManager implements DatabaseBackend {
             dsl(conn).execute(sql);
         }
 
-        // Per-component storage table (phase 2). Each row holds one component
-        // (inventory, vitals, food, etc.) for one player, with its own version
-        // and checksum. The composite PK (cluster_id, uuid, component) gives
-        // O(1) point lookups and lets us UPDATE only the changed component on
-        // save. cluster_id is the first PK column so multiple clusters can
-        // share the table without colliding.
+        // Each row holds one independently synchronized field. The historical
+        // table/column names are retained, but schema generation 4 assigns the
+        // bitmap to SyncField and persists a SHA-256 content fingerprint.
         //
         // The `generation` column tracks which full-Blob baseline this component
         // row belongs to. On load, only rows where generation == player_data.component_generation
@@ -391,6 +388,7 @@ public class DatabaseManager implements DatabaseBackend {
                 `data` LONGBLOB NOT NULL,
                 `version` BIGINT NOT NULL DEFAULT 0,
                 `checksum` BIGINT NOT NULL DEFAULT 0,
+                `fingerprint` BINARY(32) NOT NULL,
                 `updated_at` BIGINT NOT NULL DEFAULT 0,
                 PRIMARY KEY (`cluster_id`, `uuid`, `component`),
                 INDEX `idx_uuid_generation` (`cluster_id`, `uuid`, `generation`)
@@ -547,7 +545,7 @@ public class DatabaseManager implements DatabaseBackend {
             "component_bitmap", "component_generation");
         requireColumns(componentTable,
             "cluster_id", "uuid", "component", "generation",
-            "data", "version", "checksum", "updated_at");
+            "data", "version", "checksum", "fingerprint", "updated_at");
     }
 
     /**
@@ -1257,14 +1255,23 @@ public class DatabaseManager implements DatabaseBackend {
         return computeChecksum(data) == expectedChecksum;
     }
 
-    // ==================== Phase 2: Per-Component Storage ====================
+    /** Compute the collision-resistant identity used to suppress unchanged field writes. */
+    public static byte[] computeFingerprint(byte[] serializedField) {
+        java.util.Objects.requireNonNull(serializedField, "serializedField");
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256").digest(serializedField);
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("JVM does not provide SHA-256", impossible);
+        }
+    }
+
+    // ==================== Field-Granular Storage ====================
 
     /**
      * Read the {@code component_bitmap} column for a player.
      *
-     * <p>Each bit corresponds to one {@link com.fastsync.sync.dirty.ComponentDirtyMask.Component}
-     * (bit position = the component's stable {@code storageBit}). A set bit means that
-     * component has a row in the {@code player_component} table at the current
+     * <p>Each bit corresponds to one {@link com.fastsync.sync.dirty.SyncField}.
+     * A set bit means that field has a row in the {@code player_component} table at the current
      * generation and should be overlaid on top of the full Blob baseline.
      *
      * <p>Returns 0 for new players (no components written yet) or when the
@@ -1294,11 +1301,25 @@ public class DatabaseManager implements DatabaseBackend {
     /**
      * Immutable holder for one component's stored data + metadata.
      */
-    public record ComponentData(byte[] data, long version, long checksum) {
+    public record ComponentData(byte[] data, long version, long checksum, byte[] fingerprint) {
+        public ComponentData(byte[] data, long version, long checksum) {
+            this(data, version, checksum, data == null ? new byte[0] : computeFingerprint(data));
+        }
+
+        public ComponentData {
+            fingerprint = fingerprint == null ? new byte[0] : fingerprint.clone();
+        }
+
+        @Override
+        public byte[] fingerprint() {
+            return fingerprint.clone();
+        }
+
         public boolean hasData() {
             return data != null && data.length > 0;
         }
-        public static ComponentData EMPTY = new ComponentData(new byte[0], 0L, 0L);
+        public static ComponentData EMPTY = new ComponentData(
+            new byte[0], 0L, 0L, new byte[0]);
     }
 
     /**
@@ -1306,9 +1327,11 @@ public class DatabaseManager implements DatabaseBackend {
      *
      * @param success         whether the upsert succeeded
      * @param oldVersion      the player_data.version before this upsert
-     * @param newVersion      the player_data.version after this upsert (oldVersion + 1)
+     * @param newVersion      oldVersion + 1 when data changed; oldVersion on a fingerprint hit
      * @param componentBitmap the new component_bitmap (old | dirtyBits)
      * @param generation      the current component_generation
+     * @param writtenBytes    bytes actually sent to field-row upserts
+     * @param writtenFields   field rows actually inserted or updated
      * @param errorMessage    rejection reason if success=false
      */
     public record ComponentBatchResult(
@@ -1317,20 +1340,26 @@ public class DatabaseManager implements DatabaseBackend {
             long newVersion,
             long componentBitmap,
             long generation,
+            long writtenBytes,
+            int writtenFields,
             String errorMessage,
             ComponentRejectReason reason) {
         public static ComponentBatchResult rejected(String msg, ComponentRejectReason reason) {
-            return new ComponentBatchResult(false, -1, -1, 0, 0, msg, reason);
+            return new ComponentBatchResult(false, -1, -1, 0, 0, 0, 0, msg, reason);
         }
         public static ComponentBatchResult rejected(String msg, ComponentRejectReason reason,
                 long actualVersion, long bitmap, long generation) {
             return new ComponentBatchResult(false, actualVersion, actualVersion,
-                bitmap, generation, msg, reason);
+                bitmap, generation, 0, 0, msg, reason);
         }
         public static ComponentBatchResult success(long oldVersion, long newVersion,
                 long bitmap, long generation) {
-            return new ComponentBatchResult(true, oldVersion, newVersion, bitmap, generation, null,
-                ComponentRejectReason.NONE);
+            return success(oldVersion, newVersion, bitmap, generation, 0, 0);
+        }
+        public static ComponentBatchResult success(long oldVersion, long newVersion,
+                long bitmap, long generation, long writtenBytes, int writtenFields) {
+            return new ComponentBatchResult(true, oldVersion, newVersion, bitmap, generation,
+                writtenBytes, writtenFields, null, ComponentRejectReason.NONE);
         }
     }
 
@@ -1464,7 +1493,7 @@ public class DatabaseManager implements DatabaseBackend {
         try (Connection conn = dataSource.getConnection()) {
             String placeholders = String.join(",", java.util.Collections.nCopies(componentNames.size(), "?"));
             String sql = String.format(
-                "SELECT `component`, `data`, `version`, `checksum` FROM `%s` " +
+                "SELECT `component`, `data`, `version`, `checksum`, `fingerprint` FROM `%s` " +
                 "WHERE `cluster_id` = ? AND `uuid` = ? AND `generation` = ? AND `component` IN (%s)",
                 componentTable, placeholders);
 
@@ -1482,7 +1511,8 @@ public class DatabaseManager implements DatabaseBackend {
                             new ComponentData(
                                 rs.getBytes("data"),
                                 rs.getLong("version"),
-                                rs.getLong("checksum")));
+                                rs.getLong("checksum"),
+                                rs.getBytes("fingerprint")));
                     }
                 }
             }
@@ -1618,13 +1648,14 @@ public class DatabaseManager implements DatabaseBackend {
 
                 // 3. Upsert component rows with current generation
                 String upsertSql = String.format("""
-                    INSERT INTO `%s` (cluster_id, uuid, component, generation, data, version, checksum, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                    INSERT INTO `%s` (cluster_id, uuid, component, generation, data, version, checksum, fingerprint, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
                     ON DUPLICATE KEY UPDATE
                         generation = VALUES(generation),
                         data = VALUES(data),
                         version = version + 1,
                         checksum = VALUES(checksum),
+                        fingerprint = VALUES(fingerprint),
                         updated_at = VALUES(updated_at)
                     """, componentTable);
 
@@ -1639,7 +1670,8 @@ public class DatabaseManager implements DatabaseBackend {
                         ps.setLong(4, generation);
                         ps.setBytes(5, data);
                         ps.setLong(6, checksum);
-                        ps.setLong(7, now);
+                        ps.setBytes(7, computeFingerprint(data));
+                        ps.setLong(8, now);
                         ps.addBatch();
                     }
                     ps.executeBatch();
@@ -1678,7 +1710,10 @@ public class DatabaseManager implements DatabaseBackend {
 
                 conn.commit();
                 conn.setAutoCommit(oldAutoCommit);
-                return ComponentBatchResult.success(currentVersion, newVersion, newBitmap, generation);
+                long writtenBytes = componentsWithData.values().stream()
+                    .mapToLong(bytes -> bytes.length).sum();
+                return ComponentBatchResult.success(currentVersion, newVersion, newBitmap,
+                    generation, writtenBytes, componentsWithData.size());
 
             } catch (SQLException | RuntimeException e) {
                 try { conn.rollback(); } catch (SQLException ignored) {}
@@ -1725,10 +1760,42 @@ public class DatabaseManager implements DatabaseBackend {
     }
 
     /** Allocation-lean component write used by the normal cursor hot path. */
-    public record ComponentWrite(String name, byte[] data, long checksum) {
+    public record ComponentWrite(
+            String name, byte[] data, long checksum, byte[] fingerprint, long storageMask) {
+        public ComponentWrite(String name, byte[] data, long checksum) {
+            this(name, data, checksum, computeFingerprint(data), 0L);
+        }
+
         public ComponentWrite {
             java.util.Objects.requireNonNull(name, "name");
             java.util.Objects.requireNonNull(data, "data");
+            java.util.Objects.requireNonNull(fingerprint, "fingerprint");
+            if (data.length == 0) {
+                throw new IllegalArgumentException("field data must not be empty");
+            }
+            if (fingerprint.length != 32) {
+                throw new IllegalArgumentException("field fingerprint must contain 32 bytes");
+            }
+            if (storageMask != 0L && Long.bitCount(storageMask) != 1) {
+                throw new IllegalArgumentException("field storageMask must contain exactly one bit");
+            }
+            if (storageMask != 0L) {
+                com.fastsync.sync.dirty.SyncField field;
+                try {
+                    field = com.fastsync.sync.dirty.SyncField.valueOf(name);
+                } catch (IllegalArgumentException unknown) {
+                    throw new IllegalArgumentException("unknown synchronized field: " + name, unknown);
+                }
+                if (field.storageMask() != storageMask) {
+                    throw new IllegalArgumentException("field/mask mismatch for " + name);
+                }
+            }
+            fingerprint = fingerprint.clone();
+        }
+
+        @Override
+        public byte[] fingerprint() {
+            return fingerprint.clone();
         }
     }
 
@@ -1746,26 +1813,181 @@ public class DatabaseManager implements DatabaseBackend {
         if (componentWrites == null || componentWrites.isEmpty()) {
             return ComponentBatchResult.rejected("no components to upsert", ComponentRejectReason.NO_COMPONENTS);
         }
+        java.util.Set<String> uniqueNames = new java.util.HashSet<>();
+        for (ComponentWrite write : componentWrites) {
+            if (!uniqueNames.add(write.name())) {
+                throw new IllegalArgumentException("duplicate field write: " + write.name());
+            }
+        }
 
         try (Connection conn = dataSource.getConnection()) {
             boolean oldAutoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
             try {
-                // Lock and advance the authoritative row first. No preliminary
-                // SELECT and no separate DB-time query are needed on success.
+                // Fingerprint comparison and the eventual writes share this
+                // row lock. Every incremental writer acquires it first, so an
+                // unchanged decision cannot race another field transaction.
+                String lockSql = String.format(
+                    "SELECT `version`, `fencing_token`, `locked_by`, `lock_session_id`, " +
+                    "`component_bitmap`, `component_generation` FROM `%s` " +
+                    "WHERE `cluster_id` = ? AND `uuid` = ? FOR UPDATE", dataTable);
+                long currentVersion;
+                long currentBitmap;
+                long currentGeneration;
+                long currentFencing;
+                String currentOwner;
+                String currentSession;
+                try (var ps = conn.prepareStatement(lockSql)) {
+                    ps.setString(1, clusterId);
+                    ps.setString(2, uuid.toString());
+                    try (var rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            conn.rollback();
+                            conn.setAutoCommit(oldAutoCommit);
+                            return ComponentBatchResult.rejected("missing player_data row",
+                                ComponentRejectReason.MISSING_BASELINE_ROW);
+                        }
+                        currentVersion = rs.getLong("version");
+                        currentBitmap = rs.getLong("component_bitmap");
+                        currentGeneration = rs.getLong("component_generation");
+                        currentFencing = rs.getLong("fencing_token");
+                        currentOwner = rs.getString("locked_by");
+                        currentSession = rs.getString("lock_session_id");
+                    }
+                }
+
+                if (!serverName.equals(currentOwner) || currentFencing != fencingToken) {
+                    conn.rollback();
+                    conn.setAutoCommit(oldAutoCommit);
+                    return ComponentBatchResult.rejected("lock/fencing mismatch (expected: "
+                        + serverName + "/ft" + fencingToken + ", actual: "
+                        + currentOwner + "/ft" + currentFencing + ")",
+                        ComponentRejectReason.LOCK_OR_FENCING_MISMATCH);
+                }
+                if (!lockSessionId.equals(currentSession)) {
+                    conn.rollback();
+                    conn.setAutoCommit(oldAutoCommit);
+                    return ComponentBatchResult.rejected("lock_session_id mismatch (expected: "
+                        + lockSessionId + ", actual: " + currentSession + ")",
+                        ComponentRejectReason.SESSION_MISMATCH);
+                }
+                if (currentVersion != expectedVersion) {
+                    conn.rollback();
+                    conn.setAutoCommit(oldAutoCommit);
+                    return ComponentBatchResult.rejected("stale collected version (expected: "
+                        + expectedVersion + ", actual: " + currentVersion + ")",
+                        ComponentRejectReason.STALE_VERSION, currentVersion,
+                        currentBitmap, currentGeneration);
+                }
+                if (currentGeneration != expectedGeneration) {
+                    conn.rollback();
+                    conn.setAutoCommit(oldAutoCommit);
+                    return ComponentBatchResult.rejected("stale component generation (expected: "
+                        + expectedGeneration + ", actual: " + currentGeneration + ")",
+                        ComponentRejectReason.STALE_GENERATION, currentVersion,
+                        currentBitmap, currentGeneration);
+                }
+                if (currentBitmap != expectedBitmap) {
+                    conn.rollback();
+                    conn.setAutoCommit(oldAutoCommit);
+                    return ComponentBatchResult.rejected("stale component bitmap (expected: 0x"
+                        + Long.toHexString(expectedBitmap) + ", actual: 0x"
+                        + Long.toHexString(currentBitmap) + ")",
+                        ComponentRejectReason.STALE_GENERATION, currentVersion,
+                        currentBitmap, currentGeneration);
+                }
+
+                String placeholders = String.join(",",
+                    java.util.Collections.nCopies(componentWrites.size(), "?"));
+                String fingerprintSql = String.format(
+                    "SELECT `component`, `fingerprint` FROM `%s` WHERE `cluster_id` = ? " +
+                    "AND `uuid` = ? AND `generation` = ? AND `component` IN (%s)",
+                    componentTable, placeholders);
+                java.util.Map<String, byte[]> storedFingerprints = new java.util.HashMap<>();
+                try (var ps = conn.prepareStatement(fingerprintSql)) {
+                    int index = 1;
+                    ps.setString(index++, clusterId);
+                    ps.setString(index++, uuid.toString());
+                    ps.setLong(index++, expectedGeneration);
+                    for (ComponentWrite write : componentWrites) ps.setString(index++, write.name());
+                    try (var rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            storedFingerprints.put(rs.getString("component"), rs.getBytes("fingerprint"));
+                        }
+                    }
+                }
+
+                java.util.List<ComponentWrite> changedWrites =
+                    new java.util.ArrayList<>(componentWrites.size());
+                long changedBits = 0L;
+                boolean legacyMask = false;
+                for (ComponentWrite write : componentWrites) {
+                    long mask = write.storageMask();
+                    byte[] stored = storedFingerprints.get(write.name());
+                    boolean unchanged = mask != 0L
+                        && (currentBitmap & mask) != 0L
+                        && stored != null
+                        && java.security.MessageDigest.isEqual(stored, write.fingerprint());
+                    if (unchanged) continue;
+                    changedWrites.add(write);
+                    if (mask == 0L) legacyMask = true;
+                    else changedBits |= mask;
+                }
+
+                if (changedWrites.isEmpty()) {
+                    String heartbeatSql = String.format(
+                        "UPDATE `%s` SET `locked_at` = " +
+                        "(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000) " +
+                        "WHERE `cluster_id` = ? AND `uuid` = ?", dataTable);
+                    try (var ps = conn.prepareStatement(heartbeatSql)) {
+                        ps.setString(1, clusterId);
+                        ps.setString(2, uuid.toString());
+                        ps.executeUpdate();
+                    }
+                    conn.commit();
+                    conn.setAutoCommit(oldAutoCommit);
+                    return ComponentBatchResult.success(currentVersion, currentVersion,
+                        currentBitmap, currentGeneration);
+                }
+                if (legacyMask) changedBits |= dirtyBits;
+
+                String upsertSql = String.format("""
+                    INSERT INTO `%s` (cluster_id, uuid, component, generation, data, version, checksum, fingerprint, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 1, ?, ?, (UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000))
+                    ON DUPLICATE KEY UPDATE
+                        generation = VALUES(generation),
+                        data = VALUES(data),
+                        version = version + 1,
+                        checksum = VALUES(checksum),
+                        fingerprint = VALUES(fingerprint),
+                        updated_at = VALUES(updated_at)
+                    """, componentTable);
+
+                try (var ps = conn.prepareStatement(upsertSql)) {
+                    for (ComponentWrite write : changedWrites) {
+                        ps.setString(1, clusterId);
+                        ps.setString(2, uuid.toString());
+                        ps.setString(3, write.name());
+                        ps.setLong(4, expectedGeneration);
+                        ps.setBytes(5, write.data());
+                        ps.setLong(6, write.checksum());
+                        ps.setBytes(7, write.fingerprint());
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                long newBitmap = currentBitmap | changedBits;
                 String updateSql = String.format(
-                    "UPDATE `%s` SET `version` = `version` + 1, " +
-                    "`component_bitmap` = `component_bitmap` | ?, " +
+                    "UPDATE `%s` SET `version` = `version` + 1, `component_bitmap` = ?, " +
                     "`locked_at` = (UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000), " +
                     "`last_updated` = (UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000), `last_server` = ? " +
                     "WHERE `cluster_id` = ? AND `uuid` = ? AND `version` = ? " +
                     "AND `component_generation` = ? AND `locked_by` = ? " +
-                    "AND `fencing_token` = ? AND `lock_session_id` = ?",
-                    dataTable);
-
+                    "AND `fencing_token` = ? AND `lock_session_id` = ?", dataTable);
                 int updated;
                 try (var ps = conn.prepareStatement(updateSql)) {
-                    ps.setLong(1, dirtyBits);
+                    ps.setLong(1, newBitmap);
                     ps.setString(2, serverName);
                     ps.setString(3, clusterId);
                     ps.setString(4, uuid.toString());
@@ -1776,101 +1998,26 @@ public class DatabaseManager implements DatabaseBackend {
                     ps.setString(9, lockSessionId);
                     updated = ps.executeUpdate();
                 }
-
                 if (updated <= 0) {
-                    ComponentBatchResult rejection = classifyComponentCasFailure(
-                        conn, uuid, serverName, fencingToken, lockSessionId,
-                        expectedVersion, expectedGeneration);
                     conn.rollback();
                     conn.setAutoCommit(oldAutoCommit);
-                    return rejection;
-                }
-
-                String upsertSql = String.format("""
-                    INSERT INTO `%s` (cluster_id, uuid, component, generation, data, version, checksum, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 1, ?, (UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000))
-                    ON DUPLICATE KEY UPDATE
-                        generation = VALUES(generation),
-                        data = VALUES(data),
-                        version = version + 1,
-                        checksum = VALUES(checksum),
-                        updated_at = VALUES(updated_at)
-                    """, componentTable);
-
-                try (var ps = conn.prepareStatement(upsertSql)) {
-                    for (ComponentWrite write : componentWrites) {
-                        ps.setString(1, clusterId);
-                        ps.setString(2, uuid.toString());
-                        ps.setString(3, write.name());
-                        ps.setLong(4, expectedGeneration);
-                        ps.setBytes(5, write.data());
-                        ps.setLong(6, write.checksum());
-                        ps.addBatch();
-                    }
-                    ps.executeBatch();
+                    return ComponentBatchResult.rejected("failed to update player_data metadata",
+                        ComponentRejectReason.METADATA_UPDATE_FAILED);
                 }
 
                 conn.commit();
                 conn.setAutoCommit(oldAutoCommit);
                 return ComponentBatchResult.success(
                     expectedVersion, expectedVersion + 1,
-                    expectedBitmap | dirtyBits, expectedGeneration);
+                    newBitmap, expectedGeneration,
+                    changedWrites.stream().mapToLong(write -> write.data().length).sum(),
+                    changedWrites.size());
             } catch (SQLException | RuntimeException e) {
                 try { conn.rollback(); } catch (SQLException ignored) {}
                 try { conn.setAutoCommit(oldAutoCommit); } catch (SQLException ignored) {}
                 throw e;
             }
         }
-    }
-
-    private ComponentBatchResult classifyComponentCasFailure(
-            Connection conn, UUID uuid, String serverName, long fencingToken,
-            String lockSessionId, long expectedVersion, long expectedGeneration) throws SQLException {
-        String sql = String.format(
-            "SELECT `version`, `fencing_token`, `locked_by`, `lock_session_id`, " +
-            "`component_bitmap`, `component_generation` " +
-            "FROM `%s` WHERE `cluster_id` = ? AND `uuid` = ?", dataTable);
-        try (var ps = conn.prepareStatement(sql)) {
-            ps.setString(1, clusterId);
-            ps.setString(2, uuid.toString());
-            try (var rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    return ComponentBatchResult.rejected("missing player_data row",
-                        ComponentRejectReason.MISSING_BASELINE_ROW);
-                }
-                long actualFencing = rs.getLong("fencing_token");
-                String actualOwner = rs.getString("locked_by");
-                String actualSession = rs.getString("lock_session_id");
-                long actualVersion = rs.getLong("version");
-                long actualBitmap = rs.getLong("component_bitmap");
-                long actualGeneration = rs.getLong("component_generation");
-                if (!serverName.equals(actualOwner) || actualFencing != fencingToken) {
-                    return ComponentBatchResult.rejected("lock/fencing mismatch (expected: "
-                        + serverName + "/ft" + fencingToken + ", actual: "
-                        + actualOwner + "/ft" + actualFencing + ")",
-                        ComponentRejectReason.LOCK_OR_FENCING_MISMATCH);
-                }
-                if (!lockSessionId.equals(actualSession)) {
-                    return ComponentBatchResult.rejected("lock_session_id mismatch (expected: "
-                        + lockSessionId + ", actual: " + actualSession + ")",
-                        ComponentRejectReason.SESSION_MISMATCH);
-                }
-                if (actualVersion != expectedVersion) {
-                    return ComponentBatchResult.rejected("stale collected version (expected: "
-                        + expectedVersion + ", actual: " + actualVersion + ")",
-                        ComponentRejectReason.STALE_VERSION, actualVersion,
-                        actualBitmap, actualGeneration);
-                }
-                if (actualGeneration != expectedGeneration) {
-                    return ComponentBatchResult.rejected("stale component generation (expected: "
-                        + expectedGeneration + ", actual: " + actualGeneration + ")",
-                        ComponentRejectReason.STALE_GENERATION, actualVersion,
-                        actualBitmap, actualGeneration);
-                }
-            }
-        }
-        return ComponentBatchResult.rejected("component metadata CAS affected no rows",
-            ComponentRejectReason.METADATA_UPDATE_FAILED);
     }
 
     /**

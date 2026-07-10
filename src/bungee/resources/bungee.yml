@@ -1,0 +1,5 @@
+name: FastSync-Bungee
+main: com.fastsync.bungee.FastSyncBungee
+version: '${version}'
+author: FastSync
+description: Proxy-assisted player data preloading for BungeeCord and Waterfall

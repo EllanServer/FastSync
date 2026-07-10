@@ -4,9 +4,13 @@ import com.google.inject.Inject;
 import com.velocitypowered.api.command.CommandSource;
 import com.velocitypowered.api.command.SimpleCommand;
 import com.velocitypowered.api.event.Subscribe;
+import com.velocitypowered.api.event.EventTask;
+import com.velocitypowered.api.event.PostOrder;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
+import com.velocitypowered.api.event.player.KickedFromServerEvent;
 import com.velocitypowered.api.event.connection.PluginMessageEvent;
 import com.velocitypowered.api.event.player.ServerPostConnectEvent;
+import com.velocitypowered.api.event.player.ServerPreConnectEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.plugin.Plugin;
@@ -66,6 +70,8 @@ public class FastSyncProxy {
     private final Path dataDirectory;
 
     private ProxyConfig config;
+    private PreloadWebSocketServer preloadWebSocketServer;
+    private ProxyPreloadCoordinator preloadCoordinator;
 
     /** i18n messages loaded from proxy-messages.yml (dot-notation keys) */
     private final Map<String, String> messages = new HashMap<>();
@@ -97,6 +103,23 @@ public class FastSyncProxy {
         // Register the handoff plugin messaging channel
         proxy.getChannelRegistrar().register(HANDOFF_CHANNEL);
 
+        if (config.isPreloadEnabled()) {
+            try {
+                preloadCoordinator = new ProxyPreloadCoordinator(config, logger);
+                preloadWebSocketServer = new PreloadWebSocketServer(
+                    config, logger, preloadCoordinator);
+                preloadCoordinator.setTransport(preloadWebSocketServer);
+                preloadWebSocketServer.start();
+            } catch (RuntimeException preloadFailure) {
+                logger.error("Failed to start preload WebSocket; normal FastSync handoff remains active",
+                    preloadFailure);
+                if (preloadCoordinator != null) preloadCoordinator.close();
+                if (preloadWebSocketServer != null) preloadWebSocketServer.close();
+                preloadCoordinator = null;
+                preloadWebSocketServer = null;
+            }
+        }
+
         // Register /fastsync command
         var commandManager = proxy.getCommandManager();
         var commandMeta = commandManager.metaBuilder("fastsync")
@@ -115,12 +138,44 @@ public class FastSyncProxy {
 
     @Subscribe
     public void onProxyShutdown(ProxyShutdownEvent event) {
+        if (preloadCoordinator != null) {
+            preloadCoordinator.close();
+            preloadCoordinator = null;
+        }
+        if (preloadWebSocketServer != null) {
+            preloadWebSocketServer.close();
+            preloadWebSocketServer = null;
+        }
         logger.info("FastSync Proxy shutting down. Tracked players: {}", playerServerMap.size());
         playerServerMap.clear();
         lastSwitchTime.clear();
         pendingStatusQueries.values().forEach(future ->
             future.completeExceptionally(new IllegalStateException("Proxy is shutting down")));
         pendingStatusQueries.clear();
+    }
+
+    /** Gate a backend switch while the optional preload transaction runs. */
+    @Subscribe(order = PostOrder.LAST)
+    public EventTask onServerPreConnect(ServerPreConnectEvent event) {
+        ProxyPreloadCoordinator coordinator = preloadCoordinator;
+        if (coordinator == null || !event.getResult().isAllowed()) {
+            return EventTask.resumeWhenComplete(CompletableFuture.completedFuture(null));
+        }
+        var current = event.getPlayer().getCurrentServer();
+        var target = event.getResult().getServer();
+        if (current.isEmpty() || target.isEmpty()) {
+            return EventTask.resumeWhenComplete(CompletableFuture.completedFuture(null));
+        }
+        String sourceName = current.get().getServerInfo().getName();
+        String targetName = target.get().getServerInfo().getName();
+        CompletableFuture<Void> gate = coordinator.prepare(
+            event.getPlayer().getUniqueId(), sourceName, targetName)
+            .thenAccept(proceed -> {
+                if (!proceed) {
+                    event.setResult(ServerPreConnectEvent.ServerResult.denied());
+                }
+            });
+        return EventTask.resumeWhenComplete(gate);
     }
 
     /**
@@ -152,6 +207,9 @@ public class FastSyncProxy {
                 sendHandoffNotify(serverConn, uuid, oldServer, newServer);
             });
         }
+        if (preloadCoordinator != null) {
+            preloadCoordinator.arrived(uuid, newServer);
+        }
     }
 
     /**
@@ -163,9 +221,20 @@ public class FastSyncProxy {
         UUID uuid = player.getUniqueId();
         String server = playerServerMap.remove(uuid);
         lastSwitchTime.remove(uuid);
+        if (preloadCoordinator != null) {
+            preloadCoordinator.playerDisconnected(uuid);
+        }
 
         if (server != null) {
             logger.info("Player {} disconnected from {}", player.getUsername(), server);
+        }
+    }
+
+    @Subscribe
+    public void onKickedFromServer(KickedFromServerEvent event) {
+        if (preloadCoordinator != null && event.kickedDuringServerConnect()) {
+            preloadCoordinator.transferFailed(event.getPlayer().getUniqueId(),
+                "Velocity backend connection failed");
         }
     }
 

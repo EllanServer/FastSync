@@ -151,6 +151,31 @@ redis:
   stream-trim-approx: true
 
 # ------------------------------------------------------------
+# Proxy-Assisted Preloading (Velocity)
+# ------------------------------------------------------------
+# Requires the matching FastSync Velocity or BungeeCord proxy plugin. Backends connect outbound to the proxy
+# over WebSocket, so no backend ports need to be exposed. The database remains
+# authoritative; WebSocket loss automatically falls back to normal login sync.
+preload:
+  enabled: false
+  proxy-url: "ws://127.0.0.1:8765/fastsync/preload"
+  # Use the same random value (at least 32 characters) on the proxy and every
+  # backend. Never commit a production secret to source control.
+  shared-secret: ""
+  # Plain ws:// is accepted only for loopback by default. Prefer wss:// through
+  # a TLS reverse proxy when Velocity and backends are on different hosts.
+  allow-insecure-remote: false
+  # Entire prepare/preload/arrival window. Timeout starts a fail-closed rollback
+  # and is clamped to leave at least 5 seconds before sync.lock-timeout.
+  timeout-ms: 5000
+  reconnect-delay-ms: 2000
+  offline-playerdata:
+    # Atomically installs vanilla fields into the primary world's playerdata
+    # file before login. Any write/race failure cancels preload and uses the
+    # normal FastSync apply path.
+    enabled: true
+
+# ------------------------------------------------------------
 # Synchronization Settings
 # ------------------------------------------------------------
 sync:
@@ -231,14 +256,15 @@ sync:
     validation-interval: 5  # every 5th save = full checksum validation
 
   # ------------------------------------------------------------
-  # Component Storage
+  # Field-Fingerprint Storage
   # ------------------------------------------------------------
-  # When enabled, dirty components are written to the player_component
-  # table instead of rewriting the full player_data Blob on every save.
-  # This means a save that touches 1 of 15 components writes 1 small row
-  # instead of 1 full Blob (~5-20KB).
+  # Dirty components are expanded into independently serialized fields.
+  # Deterministic binary NBT and persisted SHA-256 fingerprints suppress
+  # unchanged field rows; a complete fingerprint hit does not bump version.
   #
   # Reads automatically merge: full Blob as base, component rows as overrides.
+  # In schema v4 these rows and bitmap bits represent stable SyncField values;
+  # the historical table and column names are retained.
   # The component_bitmap column on player_data tracks which components are
   # migrated — readers check the bitmap to decide the read path.
   #

@@ -1,6 +1,6 @@
 # FastSync
 
-FastSync is a high-performance, cross-server Minecraft player data synchronization plugin for Paper, Folia, and Velocity. It combines binary NBT serialization, LZ4/ZSTD compression, MySQL persistence, and Redis coordination. Fencing tokens and versioned compare-and-set writes protect player data from stale or split-brain updates.
+FastSync is a high-performance, cross-server Minecraft player data synchronization plugin for Paper, Folia, Velocity, and BungeeCord. It combines binary NBT serialization, LZ4/ZSTD compression, MySQL persistence, and optional proxy-assisted preloading. Fencing tokens and versioned compare-and-set writes protect player data from stale or split-brain updates.
 
 ## Core Features
 
@@ -17,8 +17,8 @@ FastSync is a high-performance, cross-server Minecraft player data synchronizati
 ### Performance
 
 - **Dedicated executors:** a bounded main async executor, a dedicated QUIT/SHUTDOWN executor, and a single-threaded audit-log executor isolate workloads.
-- **Dirty tracking:** event-driven component markers let periodic saves skip unchanged data and avoid most full serialization work.
-- **Component storage:** inventory, vitals, experience, PDC, and other components can be updated independently instead of rewriting the full player blob.
+- **Dirty tracking:** event-driven component markers cheaply identify fields that may have changed and avoid most full serialization work.
+- **Field fingerprints:** independently serialized fields use deterministic binary NBT and persisted SHA-256 fingerprints. Fingerprint hits write no field row and do not advance the global version.
 - **Configuration-aware collection:** disabled synchronization features are not collected or serialized.
 - **LZ4 or ZSTD:** the v3 envelope identifies its compression algorithm and rejects legacy envelopes. LZ4 is optimized for latency; ZSTD favors compression ratio.
 - **Batched heartbeats:** one JDBC batch refreshes all online-player locks.
@@ -37,9 +37,20 @@ FastSync is a high-performance, cross-server Minecraft player data synchronizati
 - **Bounded streams:** `XADD` trims old entries to prevent unbounded memory growth; the default limit is 100,000 entries.
 - **Cached health checks:** `isHealthy()` caches results for two seconds to avoid repeated Redis pings during login spikes.
 
+### Proxy-Assisted Preloading
+
+- **Velocity, BungeeCord, and Waterfall:** the proxy starts a transfer before the target backend login begins. Waterfall uses the same drop-in Bungee adapter.
+- **Independent WebSocket channel:** backends connect outbound to the proxy; no player plugin-message carrier or Redis coordination round trip is required on the optimized path.
+- **Frozen source snapshot:** the source cancels player-owned mutations, uses the existing per-player save lane, performs a fenced final CAS save, and releases the lock atomically.
+- **Parallel target prefetch:** source save and target lock waiting start together. The target verifies the source's committed version over WebSocket before it may install offline data or report READY.
+- **Pending-lock heartbeat:** a target READY session keeps its exact fencing-token/session lock alive until join; a proven heartbeat loss invalidates the preload instead of admitting stale memory.
+- **Native offline install:** inventory, ender chest, food, experience, game mode, fire, air, and flight fields can be atomically installed in `playerdata/<uuid>.dat`; extension fields still use the normal join apply path.
+- **Fail-safe rollback:** any WebSocket, database, offline-file, timeout, early-login, or backend-connect failure cancels the optimization and returns to the original login synchronization path.
+- **Ownership-aware unfreeze:** the five-second timeout never blindly unfreezes a player. The source must reacquire the authoritative MySQL lock with a new fencing token first.
+
 ## Architecture
 
-### Five Layers
+### Six Layers
 
 | Layer | Technology | Responsibility |
 |---|---|---|
@@ -47,9 +58,10 @@ FastSync is a high-performance, cross-server Minecraft player data synchronizati
 | **Compression** | `lz4-java` + `zstd-jni` | NBT `byte[]` to a self-describing v3 LZ4/ZSTD blob; legacy envelopes are rejected |
 | **Storage** | MySQL 8.0+ + jOOQ DSL + HikariCP | Optimistic writes guarded by version, fencing token, server, and lock session |
 | **Coordination** | Redis 6.2+ + Redisson | RTopic lock notifications and reliable RStream events |
+| **Preload** | Authenticated binary WebSocket + proxy events | Source freeze/save, target prefetch, admission gating, cancellation, and rollback |
 | **Audit** | Java NIO `FileChannel` | Per-player append-only ordered operation logs |
 
-Paper's binary item payload includes Minecraft `DataVersion`, and the server applies its data converter when reading newer versions. FastSync additionally hard-gates the database schema, player payload, compression envelope, and WAL to storage generation v3. See the [Paper ItemStack binary API](https://jd.papermc.io/paper/1.21.11/org/bukkit/inventory/ItemStack.html).
+Paper's binary item payload includes Minecraft `DataVersion`, and the server applies its data converter when reading newer versions. FastSync hard-gates database schema v4 and payload/compression/WAL format v3 so incompatible nodes cannot share storage. See the [Paper ItemStack binary API](https://jd.papermc.io/paper/1.21.11/org/bukkit/inventory/ItemStack.html).
 
 Paper's public bulk API still serializes each non-empty item internally. FastSync's bulk representation removes its own per-slot outer NBT tags; it does not claim to reduce the number of item codec calls.
 
@@ -91,6 +103,21 @@ Redis RStream: publish PLAYER_CHECKOUT for other servers
 
 Redis only tells waiting servers when to retry. Every retry still has to acquire the authoritative MySQL lock. A Redis timeout never bypasses fencing or forces a player into the server.
 
+The preload fast path follows a stricter transaction:
+
+```text
+Proxy PreConnect
+  -> dispatch source freeze/save and target lock wait concurrently
+  -> source fenced final save/release
+  -> proxy confirms committed source version to target over WebSocket
+  -> target verifies version, then optionally installs playerdata atomically
+  -> target READY(version, fencing token)
+  -> proxy admits connection
+  -> backend login consumes the verified in-memory preload
+```
+
+Source and target versions must match before admission. A target preload that is not consumed releases its lock. A failed transfer resumes the source only after it safely reacquires ownership.
+
 ### Thread Model
 
 | Thread | Purpose | Database I/O |
@@ -101,6 +128,7 @@ Redis only tells waiting servers when to retry. Every retry still has to acquire
 | `FastSync-FinalSave-N` | Dedicated QUIT/SHUTDOWN final saves | Allowed |
 | `FastSync-OpLog-1` | Append-only audit log | None |
 | Async pre-login thread | Login loading with semaphore backpressure | Allowed |
+| WebSocket I/O / virtual thread | Preload protocol and target database prefetch | Allowed |
 
 ## Supported Versions
 
@@ -108,6 +136,8 @@ Redis only tells waiting servers when to retry. Every retry still has to acquire
 |---|---|
 | Paper / Folia | **1.21.11 to 26.2** using one Java 21 bytecode JAR, verified against both API endpoints |
 | Velocity | 3.5.0-SNAPSHOT |
+| BungeeCord | 26.1-R0.1-SNAPSHOT |
+| Waterfall | Bungee-compatible adapter; Waterfall is end-of-life, so Velocity is recommended for new deployments |
 | JDK | 21+ for Paper 1.21.11; Paper 26.2 servers require JDK 25+ |
 | MySQL | 8.0+ or a compatible MariaDB release |
 | Redis | 6.2+; optional, strongly recommended |
@@ -125,13 +155,20 @@ All backends in one FastSync cluster should run the same Minecraft data version.
 
 Place `build/libs/FastSync-1.0.0.jar` in the `plugins/` directory of every Paper or Folia backend. This is a thin JAR. Paper downloads Maven Central libraries on first startup, while `FastSyncPluginLoader` resolves Sparrow from the Momirealms repository. No `--add-opens` flags or other JVM arguments are required.
 
-### 3. Install the Velocity Plugin (Optional)
+### 3. Install One Proxy Plugin (Optional)
 
-The backend works without the proxy plugin. Installing `FastSync-Proxy-1.0.0.jar` adds:
+The backend works without a proxy plugin. Install the artifact matching the proxy in its `plugins/` directory:
+
+- Velocity: `FastSync-Proxy-1.0.0.jar`
+- BungeeCord / Waterfall: `FastSync-Bungee-1.0.0.jar`
+
+The Velocity proxy module adds:
 
 - `/fastsync status` for aggregated backend health.
 - `/fastsync players` for player-to-backend visibility.
-- Handoff notifications that record server switches. Backend login gates still own lock waiting and final admission.
+- Optional pre-connect source save and target preload with fail-safe fallback.
+
+The BungeeCord adapter also runs on Waterfall through its drop-in Bungee API. It provides the same preload transaction and fallback path, but does not expose the Velocity status commands. Do not install both proxy artifacts on the same proxy process.
 
 ### 4. Basic Configuration
 
@@ -152,9 +189,31 @@ redis:
   enabled: true
   host: "redis.example.com"
   port: 6379
+
+preload:
+  enabled: true
+  proxy-url: "ws://127.0.0.1:8765/fastsync/preload"
+  shared-secret: "REPLACE_WITH_THE_SAME_32_PLUS_CHARACTER_RANDOM_SECRET"
 ```
 
 Every backend in the cluster must use the same database and Redis service. Each backend must have a unique `server-name`.
+
+Then configure the selected proxy's `proxy-config.yml` with the same cluster ID and secret:
+
+```yaml
+preload:
+  enabled: true
+  bind-host: "127.0.0.1"
+  port: 8765
+  path: "/fastsync/preload"
+  cluster-id: "survival-main"
+  shared-secret: "REPLACE_WITH_THE_SAME_32_PLUS_CHARACTER_RANDOM_SECRET"
+  timeout-ms: 5000
+```
+
+The built-in endpoint is plaintext. Keep it on loopback and use a TLS reverse proxy for cross-host `wss://` connections. `allow-insecure-bind` and backend `allow-insecure-remote` are explicit trusted-network escape hatches.
+
+Restart the proxy after changing preload bind, port, path, or enablement settings. Backend preload changes are also restart-only and `/fastsync reload` will reject them.
 
 ## Configuration Reference
 
@@ -193,6 +252,31 @@ Every backend in the cluster must use the same database and Redis service. Each 
 | `streams-enabled` | `true` | Enable reliable Redis Stream events |
 | `stream-maxlen` | `100000` | Maximum stream entries; `0` disables trimming |
 | `stream-trim-approx` | `true` | Use approximate `~MAXLEN` trimming |
+
+### Backend Preload (`preload:`)
+
+| Option | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Enable proxy-assisted preload; normal synchronization remains available when disabled or disconnected |
+| `proxy-url` | `ws://127.0.0.1:8765/fastsync/preload` | Proxy WebSocket URL; use `wss://` across hosts |
+| `shared-secret` | `""` | Shared proxy/backend secret; at least 32 characters when enabled |
+| `allow-insecure-remote` | `false` | Permit plaintext `ws://` to a non-loopback host |
+| `timeout-ms` | `5000` | Complete transaction and local rollback window; backend clamps it to at least 5 seconds below `sync.lock-timeout` |
+| `reconnect-delay-ms` | `2000` | Delay before reconnecting a lost WebSocket |
+| `offline-playerdata.enabled` | `true` | Atomically install vanilla fields before login; any failure falls back to normal apply |
+
+### Proxy Preload (`preload:` in `proxy-config.yml`)
+
+| Option | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Start the proxy preload endpoint |
+| `bind-host` | `127.0.0.1` | WebSocket listen address |
+| `allow-insecure-bind` | `false` | Permit plaintext listening on a non-loopback address |
+| `port` | `8765` | WebSocket listen port |
+| `path` | `/fastsync/preload` | WebSocket path |
+| `cluster-id` | `survival-main` | Must match every backend in this logical cluster |
+| `shared-secret` | `""` | Must match every backend; at least 32 characters |
+| `timeout-ms` | `5000` | Source-save plus target-preload deadline; keep it equal to the backend value |
 
 ### Synchronization (`sync:`)
 
@@ -237,7 +321,7 @@ Every backend in the cluster must use the same database and Redis service. Each 
 
 | Option | Default | Description |
 |---|---|---|
-| `enabled` | `true` | Selective component collection and one-transaction fenced CAS writes; existing overlays remain readable when disabled |
+| `enabled` | `true` | Selective collection plus deterministic field fingerprints and one-transaction fenced writes; existing overlays remain readable when disabled |
 | `batch-size` | `15` | Maximum components in one transaction |
 
 ### Final-Save WAL (`final-save.spool:`)
@@ -338,14 +422,15 @@ Artifacts:
 
 - `build/libs/FastSync-1.0.0.jar`: Paper/Folia backend plugin.
 - `build/libs/FastSync-Proxy-1.0.0.jar`: Velocity proxy plugin.
+- `build/libs/FastSync-Bungee-1.0.0.jar`: BungeeCord preload proxy plugin.
 
-Both artifacts are thin JARs. Runtime dependencies are not bundled into them.
+All three artifacts are thin JARs. Runtime dependencies are not bundled into them.
 
 ## Database Schema
 
-The current storage generation is **v3** and uses Paper's bulk item NBT format. It is intentionally incompatible with v2. FastSync refuses an older `schema_version` without migrating, overwriting, or deleting existing tables. It also preserves and refuses to replay v1/v2 final-save WAL records.
+The current database schema is **v4**. Incremental rows now represent individual `SyncField` values and include SHA-256 fingerprints; their bitmap meaning is intentionally incompatible with schema v3. Player payloads, compression envelopes, and final-save WAL remain format v3. FastSync refuses a mismatched `schema_version` without migrating, overwriting, or deleting existing tables.
 
-Before upgrading, stop every FastSync node, back up the old database, and archive the old WAL directory. Then use a new empty database or table prefix and a new empty WAL directory. Never allow v2 and v3 nodes to write the same tables.
+Before upgrading, stop every FastSync node and back up the database. Then use a new empty database or table prefix; automatic migration is intentionally unavailable. Never allow schema v3 and v4 nodes to write the same tables.
 
 ### `player_data`
 
@@ -381,6 +466,7 @@ CREATE TABLE fastsync_player_component (
     data       LONGBLOB NOT NULL,
     version    BIGINT NOT NULL DEFAULT 0,
     checksum   BIGINT NOT NULL DEFAULT 0,
+    fingerprint BINARY(32) NOT NULL,
     updated_at BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (cluster_id, uuid, component),
     INDEX idx_uuid_generation (cluster_id, uuid, generation)
@@ -483,6 +569,16 @@ The inventory-envelope benchmark measures only FastSync's outer NBT representati
 
 Yes. Disable `redis.enabled` to use database polling. Lock safety remains in MySQL, but latency and database load increase.
 
+The proxy preload fast path does not require a Redis round trip. Redis remains useful for normal-login fallback, reliable cluster events, and deployments that do not enable proxy preload.
+
+**What happens if preload fails halfway through a transfer?**
+
+The proxy sends cancellation to both backends. The target discards its in-memory data and releases only its own token/session lock. A READY target lock participates in the normal batched heartbeat until join. The source remains frozen until it either disconnects successfully or reacquires the MySQL lock with a new fencing token. If the WebSocket is unavailable, backend-local deadlines perform the same cleanup and the connection uses normal FastSync login synchronization.
+
+**Can offline playerdata writing overwrite unrelated vanilla or plugin fields?**
+
+FastSync reads the existing compressed NBT file, replaces only the enabled vanilla fields it owns, preserves all other tags, fsyncs a temporary file, and requires an atomic same-directory replacement. It also maintains `.dat_old`. A malformed file, unsupported atomic move, or login race cancels preload instead of replacing the file.
+
 **How does FastSync prevent cross-server overwrites?**
 
 Every write validates the expected version, fencing token, server identity, and lock session. Rejected states are preserved as conflict snapshots or final-save WAL records where applicable.
@@ -537,6 +633,7 @@ Item payloads are already Paper/Minecraft binary NBT. Adding Protobuf would not 
 | [Sparrow-NBT](https://github.com/MrCraftCod/Sparrow) | NBT serialization |
 | [PaperMC](https://papermc.io/) | Paper and Folia APIs |
 | [Velocity](https://papermc.io/software/velocity) | Velocity proxy API |
+| [BungeeCord](https://github.com/SpigotMC/BungeeCord) | BungeeCord proxy API |
 
 ## License
 

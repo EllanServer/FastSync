@@ -14,6 +14,7 @@ repositories {
     // this is a development snapshot; if you pin Velocity to a stable release
     // you can likely drop this repository.
     maven("https://oss.sonatype.org/content/repositories/snapshots/")
+    maven("https://hub.spigotmc.org/nexus/content/repositories/snapshots/")
     // Sparrow 系列库（sparrow-nbt / sparrow-yaml）
     // 由 Xiao-MoMi 维护并发布到此仓库。
     maven("https://repo.momirealms.net/releases/")
@@ -94,6 +95,8 @@ dependencies {
     compileOnly("io.netty:netty-transport:4.2.15.Final")
     compileOnly("io.netty:netty-buffer:4.2.15.Final")
     compileOnly("io.netty:netty-codec:4.2.15.Final")
+    compileOnly("io.netty:netty-codec-http:4.2.15.Final")
+    compileOnly("io.netty:netty-handler:4.2.15.Final")
     compileOnly("io.netty:netty-resolver:4.2.15.Final")
 
     // Self-contained runtime deps: implementation keeps local tests and
@@ -275,6 +278,8 @@ dependencies {
     add("velocityOnly", "io.netty:netty-transport:4.2.15.Final")
     add("velocityOnly", "io.netty:netty-buffer:4.2.15.Final")
     add("velocityOnly", "io.netty:netty-codec:4.2.15.Final")
+    add("velocityOnly", "io.netty:netty-codec-http:4.2.15.Final")
+    add("velocityOnly", "io.netty:netty-handler:4.2.15.Final")
     add("velocityOnly", "io.netty:netty-resolver:4.2.15.Final")
     // SnakeYAML for proxy-config.yml parsing (Velocity bundles it at runtime)
     add("velocityOnly", "org.yaml:snakeyaml:2.6")
@@ -296,10 +301,79 @@ val velocityJar = tasks.register<Jar>("velocityJar") {
     archiveBaseName.set("FastSync-Proxy")
     archiveVersion.set(version.toString())
     from(sourceSets["velocity"].output)
+    // The binary preload protocol is shared with the backend without shading
+    // the rest of the backend implementation into the thin proxy artifact.
+    from(sourceSets["main"].output) {
+        include("com/fastsync/preload/PreloadProtocol*.class")
+    }
     manifest {
         attributes(
             "Main-Class" to "com.fastsync.velocity.FastSyncProxy",
             "Implementation-Title" to "FastSync Proxy",
+            "Implementation-Version" to project.version.toString()
+        )
+    }
+}
+
+// =============================================================================
+// BungeeCord proxy adapter (reuses the audited WebSocket transaction core)
+// =============================================================================
+sourceSets {
+    create("bungee") {
+        java {
+            srcDir("src/bungee/java")
+        }
+        resources {
+            srcDir("src/bungee/resources")
+        }
+        compileClasspath += sourceSets["main"].output + sourceSets["velocity"].output
+        runtimeClasspath += sourceSets["main"].output + sourceSets["velocity"].output
+    }
+}
+
+val bungeeOnly = configurations.create("bungeeOnly")
+dependencies {
+    add("bungeeOnly", "net.md-5:bungeecord-api:26.1-R0.1-SNAPSHOT")
+    add("bungeeOnly", "org.slf4j:slf4j-api:2.0.18")
+    add("bungeeOnly", "org.yaml:snakeyaml:2.6")
+    add("bungeeOnly", platform("io.netty:netty-bom:4.2.15.Final"))
+    add("bungeeOnly", "io.netty:netty-transport:4.2.15.Final")
+    add("bungeeOnly", "io.netty:netty-buffer:4.2.15.Final")
+    add("bungeeOnly", "io.netty:netty-codec:4.2.15.Final")
+    add("bungeeOnly", "io.netty:netty-codec-http:4.2.15.Final")
+    add("bungeeOnly", "io.netty:netty-handler:4.2.15.Final")
+}
+sourceSets["bungee"].compileClasspath += bungeeOnly
+
+tasks.named<JavaCompile>("compileBungeeJava") {
+    dependsOn("velocityClasses")
+}
+
+tasks.named<ProcessResources>("processBungeeResources") {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    filesMatching("bungee.yml") {
+        expand("version" to project.version.toString())
+    }
+}
+
+val bungeeJar = tasks.register<Jar>("bungeeJar") {
+    group = "build"
+    description = "Packages the BungeeCord preload proxy plugin JAR."
+    archiveBaseName.set("FastSync-Bungee")
+    archiveVersion.set(version.toString())
+    from(sourceSets["bungee"].output)
+    from(sourceSets["velocity"].output) {
+        include("com/fastsync/velocity/ProxyConfig*.class")
+        include("com/fastsync/velocity/PreloadWebSocketServer*.class")
+        include("com/fastsync/velocity/ProxyPreloadCoordinator*.class")
+        include("proxy-config.yml")
+    }
+    from(sourceSets["main"].output) {
+        include("com/fastsync/preload/PreloadProtocol*.class")
+    }
+    manifest {
+        attributes(
+            "Implementation-Title" to "FastSync Bungee",
             "Implementation-Version" to project.version.toString()
         )
     }
@@ -332,7 +406,7 @@ tasks.named<Jar>("jar") {
 }
 
 tasks.named("assemble") {
-    dependsOn("jar", velocityJar)
+    dependsOn("jar", velocityJar, "bungeeJar")
 }
 
 val verifyPluginRuntime = tasks.register<JavaExec>("verifyPluginRuntime") {
@@ -388,8 +462,73 @@ val verifyJava21Bytecode = tasks.register("verifyJava21Bytecode") {
     }
 }
 
+val verifyProxyArtifacts = tasks.register("verifyProxyArtifacts") {
+    group = "verification"
+    description = "Verifies thin Velocity/Bungee artifacts and preload metadata."
+    dependsOn(velocityJar, bungeeJar)
+    val velocityArchive = velocityJar.flatMap { it.archiveFile }
+    val bungeeArchive = bungeeJar.flatMap { it.archiveFile }
+    inputs.files(velocityArchive, bungeeArchive)
+    doLast {
+        fun verifyThinProxy(file: java.io.File, metadata: String) {
+            check(file.length() < 1_000_000L) {
+                "Proxy artifact ${file.name} is unexpectedly large; dependencies may have been bundled"
+            }
+            ZipFile(file).use { zip ->
+                check(zip.getEntry(metadata) != null) { "${file.name} is missing $metadata" }
+                check(zip.getEntry("com/fastsync/preload/PreloadProtocol.class") != null) {
+                    "${file.name} is missing the shared preload protocol"
+                }
+                check(zip.entries().asSequence().none { it.name.startsWith("io/netty/") }) {
+                    "${file.name} contains bundled Netty classes"
+                }
+                val metadataText = zip.getInputStream(zip.getEntry(metadata))
+                    .bufferedReader().use { it.readText() }
+                check(!metadataText.contains("$" + "{")) {
+                    "$metadata still contains a template placeholder"
+                }
+            }
+        }
+        verifyThinProxy(velocityArchive.get().asFile, "velocity-plugin.json")
+        verifyThinProxy(bungeeArchive.get().asFile, "bungee.yml")
+    }
+}
+
+val verifyWaterfallCompatibility = tasks.register("verifyWaterfallCompatibility") {
+    group = "verification"
+    description = "Verifies the Bungee adapter is safe to load on Waterfall's drop-in Bungee API."
+    dependsOn(bungeeJar)
+    val archive = bungeeJar.flatMap { it.archiveFile }
+    inputs.file(archive)
+    doLast {
+        ZipFile(archive.get().asFile).use { zip ->
+            val metadata = checkNotNull(zip.getEntry("bungee.yml")) {
+                "Bungee/Waterfall artifact is missing bungee.yml"
+            }
+            val metadataText = zip.getInputStream(metadata)
+                .bufferedReader().use { it.readText() }
+            check("main: com.fastsync.bungee.FastSyncBungee" in metadataText) {
+                "Bungee/Waterfall artifact has the wrong plugin entry point"
+            }
+            val velocityLinks = zip.entries().asSequence()
+                .filter { it.name.endsWith(".class") }
+                .filter { entry ->
+                    val constants = zip.getInputStream(entry).use { it.readBytes() }
+                        .toString(Charsets.ISO_8859_1)
+                    "com/velocitypowered/" in constants
+                }
+                .map { it.name }
+                .toList()
+            check(velocityLinks.isEmpty()) {
+                "Bungee/Waterfall artifact links Velocity-only API classes: $velocityLinks"
+            }
+        }
+    }
+}
+
 tasks.named("check") {
-    dependsOn("test", verifyPluginRuntime, verifyPluginMetadata, verifyJava21Bytecode)
+    dependsOn("test", verifyPluginRuntime, verifyPluginMetadata,
+        verifyJava21Bytecode, verifyProxyArtifacts, verifyWaterfallCompatibility)
 }
 
 val jmhBenchmark = tasks.register<JavaExec>("jmhBenchmark") {

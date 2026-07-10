@@ -154,7 +154,7 @@ public class ItemStackCompat {
         return encoded;
     }
 
-    static boolean isEmpty(ItemStack item) {
+    public static boolean isEmpty(ItemStack item) {
         return item == null || isAir(item.getType());
     }
 }

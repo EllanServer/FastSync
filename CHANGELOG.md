@@ -1,5 +1,21 @@
 # FastSync CHANGELOG
 
+## [Unreleased] - Proxy-assisted preload
+
+- Added authenticated binary WebSocket coordination for Velocity, BungeeCord, and Waterfall through the drop-in Bungee adapter.
+- Source save and target lock waiting now start concurrently. A protocol-v2 source-version confirmation gates target offline-file installation, so an expired-lock race cannot install an unconfirmed snapshot.
+- Proxy preload lock waiting bypasses Redis and polls only the authoritative MySQL lock until the shared deadline; normal logins retain Redis release notifications.
+- Superseded proxy connection requests can no longer resume after a newer target request becomes authoritative.
+- Added deterministic field-level binary NBT rows and persisted SHA-256 fingerprints. Only changed fields are upserted; a full fingerprint hit leaves both field-row and global versions unchanged.
+- Bumped the database schema gate to v4. Automatic migration remains disabled because the incremental bitmap changed from grouped components to fields.
+- Added pre-connect source freezing, per-player ordered fenced final saves, atomic lock release, target lock acquisition, and complete `PlayerData` prefetch.
+- Added native compressed-NBT `playerdata/<uuid>.dat` installation for vanilla-owned fields. Writes use Minecraft's named-root binary format, preserve unrelated tags, fsync temporary and backup files, require atomic replacement, and cancel on an early-login race.
+- Added five-second backend-local transfer deadlines and target-pending lock heartbeats. Failed transfers release target preload locks and resume the source only after it reacquires MySQL ownership with a new fencing token.
+- Added automatic fallback to the existing `AsyncPlayerPreLoginEvent` synchronization path when WebSocket, database, file installation, version validation, or backend connection fails.
+- Added protocol bounds, shared-secret and cluster authentication, loopback-safe defaults, heartbeat disconnect detection, response identity checks, and source/target version matching.
+- Added thin `FastSync-Bungee-1.0.0.jar` packaging alongside the existing backend and Velocity artifacts.
+- Added binary-protocol, atomic playerdata writer, WebSocket transport, and proxy transaction tests.
+
 ## [Unreleased] — Upstream regression and Paper 26.2 audit
 
 - Completed the component-storage hot path and enabled it by default for fresh

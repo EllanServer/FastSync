@@ -1,5 +1,13 @@
 # FastSync 维护告示 (Maintenance Notes)
 
+## Schema v4 addendum (2026-07-10)
+
+- `component_bitmap` now contains stable `SyncField` bits, not `ComponentDirtyMask.Component` ordinals.
+- `player_component.component` stores one field name and `fingerprint BINARY(32)` stores SHA-256 over deterministic, uncompressed field NBT.
+- Dirty events remain component-grained only as a cheap candidate filter. The database transaction locks `player_data`, compares field fingerprints, writes only changed rows, and advances the global version only when at least one field changes.
+- Schema v4 is intentionally incompatible with v3. There is no automatic migration; deploy against an empty database or table prefix.
+- Proxy protocol v2 dispatches source and target work concurrently, but target `playerdata` installation is gated by the source's committed version confirmation.
+
 > **本文件面向未来的 FastSync 维护者**。记录了在对 `component-storage` 进行严格审查（对照 Minecraft 1.21.11 / Paper 源码）过程中发现的所有问题、修复状态、以及需要长期关注的事项。
 >
 > **任何修改 `component-storage` / 序列化路径 / 跨服同步逻辑的 PR 都应该先读完本文件相关章节。**
