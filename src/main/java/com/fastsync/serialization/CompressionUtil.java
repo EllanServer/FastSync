@@ -30,7 +30,7 @@ import java.util.Objects;
  * </ul>
  *
  * <p>The algorithm is selected via {@link #setAlgorithm(CompressionAlgorithm)}
- * and defaults to LZ4 for backward compatibility. ZSTD provides ~30-50% better
+ * and defaults to LZ4 for hot-path latency. ZSTD provides ~30-50% better
  * compression ratio on NBT data at slightly higher CPU cost, making it ideal
  * for disk-bound paths (FinalSaveSpool, SnapshotManager).
  *
@@ -42,14 +42,11 @@ import java.util.Objects;
  */
 public class CompressionUtil {
 
-    public static final byte FORMAT_VERSION = 2;
+    public static final byte FORMAT_VERSION = 3;
     public static final byte FLAG_COMPRESSED = 0x01;
     public static final byte FLAG_ALGORITHM_MASK = 0x06; // bits 1-2
     public static final byte FLAG_ALGORITHM_LZ4 = 0x00;
     public static final byte FLAG_ALGORITHM_ZSTD = 0x02;
-
-    // Legacy format version 1 (LZ4 only) — still readable by unwrap()
-    public static final byte FORMAT_VERSION_LEGACY = 1;
 
     private static final LZ4Factory factory = LZ4Factory.fastestInstance();
     private static final LZ4Compressor lz4Compressor = factory.fastCompressor();
@@ -69,7 +66,7 @@ public class CompressionUtil {
     private static volatile int maxWrappedBytes = DEFAULT_MAX_WRAPPED_BYTES;
     private static volatile boolean enabled = true;
 
-    // Default algorithm — LZ4 for backward compatibility and hot-path speed
+    // Default algorithm — LZ4 for hot-path speed
     private static volatile CompressionAlgorithm algorithm = CompressionAlgorithm.LZ4;
 
     // ZSTD compression level (1-22, higher = better ratio but slower)
@@ -264,9 +261,9 @@ public class CompressionUtil {
     /**
      * Unwraps and optionally decompresses data.
      *
-     * <p>Supports both format version 1 (legacy LZ4-only) and version 2
-     * (multi-algorithm). This ensures backward compatibility with data
-     * written by older plugin versions.
+     * <p>Only the current storage generation is accepted. Database schema,
+     * player payload, compression envelope, and final-save WAL all advance
+     * together so an old blob can never be interpreted by a new writer.
      *
      * @param wrappedData data produced by {@link #wrap}
      * @return raw serialized data
@@ -286,27 +283,20 @@ public class CompressionUtil {
         byte version = wrappedData[0];
         byte flags = wrappedData[1];
 
-        // Support legacy format version 1 (LZ4 only, no algorithm bits)
-        if (version != FORMAT_VERSION && version != FORMAT_VERSION_LEGACY) {
+        if (version != FORMAT_VERSION) {
             throw new CorruptDataException("Unsupported format version: " + version
-                + " (expected " + FORMAT_VERSION + " or " + FORMAT_VERSION_LEGACY + ")");
+                + " (required " + FORMAT_VERSION + "; legacy formats are not supported)");
         }
 
         // Validate that only known flag bits are set.
-        // v2 allows: FLAG_COMPRESSED (0x01) + FLAG_ALGORITHM_MASK (0x06) = 0x07
-        // v1 (legacy) only allows FLAG_COMPRESSED (0x01)
-        byte allowedFlags = (version == FORMAT_VERSION_LEGACY)
-            ? FLAG_COMPRESSED
-            : (byte) (FLAG_COMPRESSED | FLAG_ALGORITHM_MASK);
+        byte allowedFlags = (byte) (FLAG_COMPRESSED | FLAG_ALGORITHM_MASK);
         if ((flags & ~allowedFlags) != 0) {
             throw new CorruptDataException("Unsupported compression flags: 0x"
                 + Integer.toHexString(flags & 0xFF));
         }
 
         boolean compressed = (flags & FLAG_COMPRESSED) != 0;
-        byte algoBits = version == FORMAT_VERSION_LEGACY
-            ? FLAG_ALGORITHM_LZ4
-            : (byte) (flags & FLAG_ALGORITHM_MASK);
+        byte algoBits = (byte) (flags & FLAG_ALGORITHM_MASK);
 
         if (!compressed && algoBits != FLAG_ALGORITHM_LZ4) {
             throw new CorruptDataException("Compression algorithm set on uncompressed payload: 0x"
@@ -337,10 +327,22 @@ public class CompressionUtil {
             }
 
             byte[] restored = new byte[originalLength];
+            int compressedLength = wrappedData.length - 6;
 
             if (algoBits == FLAG_ALGORITHM_ZSTD) {
                 try {
-                    long decompressed = Zstd.decompressByteArray(restored, 0, originalLength, wrappedData, 6, wrappedData.length - 6);
+                    long frameLength = Zstd.findFrameCompressedSize(
+                        wrappedData, 6, compressedLength);
+                    if (Zstd.isError(frameLength)) {
+                        throw new ZstdException(frameLength);
+                    }
+                    if (frameLength != compressedLength) {
+                        throw new CorruptDataException(
+                            "ZSTD frame length mismatch (frame=" + frameLength
+                                + ", available=" + compressedLength + ")");
+                    }
+                    long decompressed = Zstd.decompressByteArray(
+                        restored, 0, originalLength, wrappedData, 6, compressedLength);
                     if (Zstd.isError(decompressed)) {
                         throw new ZstdException(decompressed);
                     }
@@ -357,7 +359,13 @@ public class CompressionUtil {
             } else {
                 // LZ4 (default)
                 try {
-                    lz4Decompressor.decompress(wrappedData, 6, restored, 0, originalLength);
+                    int consumed = lz4Decompressor.decompress(
+                        wrappedData, 6, restored, 0, originalLength);
+                    if (consumed != compressedLength) {
+                        throw new CorruptDataException(
+                            "LZ4 frame length mismatch (consumed=" + consumed
+                                + ", available=" + compressedLength + ")");
+                    }
                 } catch (LZ4Exception e) {
                     throw new CorruptDataException(
                         "LZ4 decompression failed (declared length=" + originalLength

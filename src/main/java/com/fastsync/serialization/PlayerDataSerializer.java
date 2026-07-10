@@ -1,7 +1,10 @@
 package com.fastsync.serialization;
 
 import com.fastsync.data.PlayerData;
+import net.momirealms.sparrow.nbt.ByteArrayTag;
+import net.momirealms.sparrow.nbt.ByteTag;
 import net.momirealms.sparrow.nbt.CompoundTag;
+import net.momirealms.sparrow.nbt.IntTag;
 import net.momirealms.sparrow.nbt.ListTag;
 import net.momirealms.sparrow.nbt.NBT;
 import net.momirealms.sparrow.nbt.Tag;
@@ -35,6 +38,9 @@ import java.util.Map;
  */
 public class PlayerDataSerializer {
 
+    private static final String FORMAT_KEY = "_format";
+    private static final int FORMAT_BULK_ITEM_ARRAYS = 3;
+
     private PlayerDataSerializer() {}
 
     /**
@@ -42,19 +48,22 @@ public class PlayerDataSerializer {
      */
     public static byte[] serialize(PlayerData data) throws IOException {
         CompoundTag root = NBT.createCompound();
+        root.putInt(FORMAT_KEY, FORMAT_BULK_ITEM_ARRAYS);
 
-        // Inventory + Armor + Offhand + Ender chest (as byte arrays from ItemStack.serializeAsBytes)
+        // Paper bulk NBT keeps slot order in one public container. Paper still
+        // encodes non-empty items individually; FastSync avoids only its own
+        // outer NBT tag allocation per slot.
         if (data.getInventory() != null) {
-            root.put("inventory", toItemStackList(data.getInventory()));
+            root.putByteArray("inventory", ItemStackCompat.serializeItems(data.getInventory()));
         }
         if (data.getArmor() != null) {
-            root.put("armor", toItemStackList(data.getArmor()));
+            root.putByteArray("armor", ItemStackCompat.serializeItems(data.getArmor()));
         }
-        if (data.getOffhand() != null) {
+        if (!ItemStackCompat.isEmpty(data.getOffhand())) {
             root.putByteArray("offhand", ItemStackCompat.serialize(data.getOffhand()));
         }
         if (data.getEnderChest() != null) {
-            root.put("enderChest", toItemStackList(data.getEnderChest()));
+            root.putByteArray("enderChest", ItemStackCompat.serializeItems(data.getEnderChest()));
         }
 
         // Vitals
@@ -90,15 +99,10 @@ public class PlayerDataSerializer {
         // (correctly) does NOT clear target effects — so the old effects
         // silently persist on server B.
         //
-        // potionEffectsPresent=true  → data.potionEffects is meaningful
-        //                               (may be empty list = "no effects")
-        // potionEffectsPresent=false → data.potionEffects was null at serialize
-        //                               time (not collected)
-        // The flag is ALWAYS written, so its absence on read is treated as an
-        // unsupported/legacy payload (deserialize throws) rather than silently
-        // preserving a stale default.
+        // potionEffectsState=1 means meaningful (possibly empty); 0 means the
+        // component was not collected. This marker is mandatory in format 3.
         if (data.getPotionEffects() != null) {
-            root.putBoolean("potionEffectsPresent", true);
+            root.putByte("potionEffectsState", (byte) 1);
             ListTag effectList = NBT.createList();
             for (PlayerData.PotionEffectData effect : data.getPotionEffects()) {
                 CompoundTag effectTag = NBT.createCompound();
@@ -114,7 +118,7 @@ public class PlayerDataSerializer {
             }
             root.put("potionEffects", effectList);
         } else {
-            root.putBoolean("potionEffectsPresent", false);
+            root.putByte("potionEffectsState", (byte) 0);
         }
 
         // Advancements (compound of compounds: key -> {criterion -> timestamp})
@@ -194,24 +198,25 @@ public class PlayerDataSerializer {
     public static PlayerData deserialize(byte[] data) throws IOException {
         CompoundTag root = NBT.fromBytes(data);
         if (root == null) {
-            return new PlayerData();
+            throw new IOException("Invalid NBT root");
         }
+        requireCurrentFormat(root, "full player payload");
 
         PlayerData playerData = new PlayerData();
 
         // Inventory + Armor + Offhand + Ender chest
-        if (root.get("inventory") instanceof ListTag invList) {
-            playerData.setInventory(fromItemStackList(invList));
+        if (root.get("inventory") != null) {
+            playerData.setInventory(readBulkItems(root, "inventory"));
         }
-        if (root.get("armor") instanceof ListTag armorList) {
-            playerData.setArmor(fromItemStackList(armorList));
+        if (root.get("armor") != null) {
+            playerData.setArmor(readBulkItems(root, "armor"));
         }
         Tag offhandTag = root.get("offhand");
         if (offhandTag != null) {
-            playerData.setOffhand(ItemStackCompat.deserialize(root.getByteArray("offhand")));
+            playerData.setOffhand(readSingleItem(root, "offhand"));
         }
-        if (root.get("enderChest") instanceof ListTag ecList) {
-            playerData.setEnderChest(fromItemStackList(ecList));
+        if (root.get("enderChest") != null) {
+            playerData.setEnderChest(readBulkItems(root, "enderChest"));
         }
 
         // Vitals
@@ -252,17 +257,8 @@ public class PlayerDataSerializer {
         playerData.setAllowFlight(root.getBoolean("allowFlight"));
 
         // Potion effects
-        // The presence flag is ALWAYS written by the current serializer (true
-        // or false), so an absent flag means the Blob was not produced by the
-        // current code path. Clean-slate: treat that as an unsupported/corrupt
-        // payload rather than silently preserving a legacy default, which could
-        // mask a stale effect set on the target server.
-        //   potionEffectsPresent=true  → set effects (may be empty list = "no effects")
-        //   potionEffectsPresent=false → set null (not collected)
-        if (root.get("potionEffectsPresent") == null) {
-            throw new IOException("Missing 'potionEffectsPresent' flag — unsupported/legacy payload");
-        }
-        if (root.getBoolean("potionEffectsPresent")) {
+        byte potionEffectsState = requireState(root, "potionEffectsState");
+        if (potionEffectsState == 1) {
             List<PlayerData.PotionEffectData> effects = new ArrayList<>();
             if (root.get("potionEffects") instanceof ListTag effectList) {
                 for (int i = 0; i < effectList.size(); i++) {
@@ -280,7 +276,6 @@ public class PlayerDataSerializer {
             // "clear all target effects" on apply.
             playerData.setPotionEffects(effects);
         } else {
-            // potionEffectsPresent=false: data was null at serialize time
             playerData.setPotionEffects(null);
         }
 
@@ -358,43 +353,55 @@ public class PlayerDataSerializer {
         return playerData;
     }
 
-    // ==================== Item Stack List Helpers ====================
+    // ==================== Binary Format Helpers ====================
 
-    /**
-     * Convert ItemStack[] to ListTag of ByteArrayTag (each item's NBT bytes).
-     */
-    private static ListTag toItemStackList(ItemStack[] items) {
-        ListTag list = NBT.createList();
-        for (ItemStack item : items) {
-            list.add(NBT.createByteArray(ItemStackCompat.serialize(item)));
+    private static void requireCurrentFormat(CompoundTag root, String context) throws IOException {
+        Tag formatTag = root.get(FORMAT_KEY);
+        if (!(formatTag instanceof IntTag)) {
+            throw new IOException(context + " missing integer " + FORMAT_KEY
+                + " marker; legacy formats are not supported");
         }
-        return list;
+        int format = root.getInt(FORMAT_KEY);
+        if (format != FORMAT_BULK_ITEM_ARRAYS) {
+            throw new IOException(context + " uses unsupported format " + format
+                + " (required " + FORMAT_BULK_ITEM_ARRAYS + ")");
+        }
     }
 
-    /**
-     * Convert ListTag of ByteArrayTag back to ItemStack[].
-     *
-     * <p>A deserialization failure for a non-empty slot is propagated as an
-     * {@link ItemSerializationException} rather than silently turned into a
-     * {@code null} slot. Silently dropping a corrupted item would delete the
-     * player's item on the next save; surfacing the failure lets the caller
-     * (load path) refuse the whole Blob / record a conflict snapshot.
-     */
-    private static ItemStack[] fromItemStackList(ListTag list) {
-        ItemStack[] items = new ItemStack[list.size()];
-        for (int i = 0; i < list.size(); i++) {
-            Tag element = list.get(i);
-            if (!(element instanceof net.momirealms.sparrow.nbt.ByteArrayTag baTag)) {
-                throw new ItemSerializationException("Invalid item tag at slot " + i
-                    + ": expected ByteArrayTag, got "
-                    + (element == null ? "null" : element.getClass().getSimpleName()));
-            }
-            // ItemStackCompat.deserialize returns null for an empty payload
-            // (a real air slot) and throws ItemSerializationException on
-            // genuine corruption. Both behaviors are correct here.
-            items[i] = ItemStackCompat.deserialize(baTag.getAsByteArray());
+    private static byte requireState(CompoundTag root, String key) throws IOException {
+        Tag stateTag = root.get(key);
+        if (!(stateTag instanceof ByteTag)) {
+            throw new IOException("Missing byte state marker '" + key + "'");
         }
-        return items;
+        byte state = root.getByte(key);
+        if (state != 0 && state != 1) {
+            throw new IOException("Invalid state " + state + " for '" + key + "'");
+        }
+        return state;
+    }
+
+    private static ItemStack[] readBulkItems(CompoundTag root, String key) {
+        Tag itemTag = root.get(key);
+        if (!(itemTag instanceof ByteArrayTag)) {
+            throw new ItemSerializationException("Invalid '" + key
+                + "' item payload: expected one bulk ByteArrayTag, got "
+                + (itemTag == null ? "null" : itemTag.getClass().getSimpleName()));
+        }
+        return ItemStackCompat.deserializeItems(root.getByteArray(key));
+    }
+
+    private static ItemStack readSingleItem(CompoundTag root, String key) {
+        Tag itemTag = root.get(key);
+        if (!(itemTag instanceof ByteArrayTag)) {
+            throw new ItemSerializationException("Invalid '" + key
+                + "' item payload: expected ByteArrayTag, got "
+                + (itemTag == null ? "null" : itemTag.getClass().getSimpleName()));
+        }
+        byte[] bytes = root.getByteArray(key);
+        if (bytes.length == 0) {
+            throw new ItemSerializationException("Empty payload for present item '" + key + "'");
+        }
+        return ItemStackCompat.deserialize(bytes);
     }
 
     // ==================== Helpers ====================
@@ -433,14 +440,14 @@ public class PlayerDataSerializer {
      *
      * @param componentName one of {@link com.fastsync.sync.dirty.ComponentDirtyMask.Component#name()}
      * @param data          the full PlayerData (only the named component is read)
-     * @return NBT-encoded byte[] for the single component, including an
-     *         explicit presence marker for valid empty state; null only for
-     *         an unknown component name.
+     * @return versioned NBT byte[] for the single component; null only for an
+     *         unknown component name. An empty compound is an explicit clear.
      */
     public static byte[] serializeComponent(String componentName, PlayerData data) throws IOException {
         CompoundTag root = NBT.createCompound();
         CompoundTag componentRoot = serializeComponentFields(componentName, data);
         if (componentRoot == null) return null;
+        root.putInt(FORMAT_KEY, FORMAT_BULK_ITEM_ARRAYS);
         root.put(componentName, componentRoot);
         return NBT.toBytes(root);
     }
@@ -457,14 +464,11 @@ public class PlayerDataSerializer {
         if (root == null) {
             throw new IOException("Invalid NBT root for component '" + componentName + "'");
         }
+        requireCurrentFormat(root, "component '" + componentName + "'");
         Tag tag = root.get(componentName);
         if (!(tag instanceof CompoundTag componentRoot)) {
             throw new IOException("Component payload missing compound root '"
                 + componentName + "'");
-        }
-        if (componentRoot.get("_present") == null || !componentRoot.getBoolean("_present")) {
-            throw new IOException("Component '" + componentName
-                + "' missing required _present marker");
         }
         deserializeComponentFields(componentName, componentRoot, data);
     }
@@ -477,8 +481,12 @@ public class PlayerDataSerializer {
         CompoundTag c = NBT.createCompound();
         switch (name) {
             case "INVENTORY" -> {
-                if (data.getInventory() != null) c.put("inventory", toItemStackList(data.getInventory()));
-                if (data.getArmor() != null) c.put("armor", toItemStackList(data.getArmor()));
+                if (data.getInventory() != null) {
+                    c.putByteArray("inventory", ItemStackCompat.serializeItems(data.getInventory()));
+                }
+                if (data.getArmor() != null) {
+                    c.putByteArray("armor", ItemStackCompat.serializeItems(data.getArmor()));
+                }
                 // CRITICAL: offhand must have an explicit present flag.
                 //
                 // If we only write the offhand field when getOffhand() != null
@@ -489,30 +497,28 @@ public class PlayerDataSerializer {
                 // Blob's old offhand item silently persists in the player's
                 // offhand slot. The empty-state signal is lost.
                 //
-                // offhandPresent=true  → offhand field is meaningful (may be null/empty)
-                // offhandPresent=false → offhand was explicitly cleared to null
-                // The flag is ALWAYS written; an absent flag on read is treated
-                // as a corrupt/unsupported component (deserializeComponentFields
-                // throws) rather than silently preserving a stale baseline offhand.
-                if (data.getOffhand() != null) {
-                    c.putBoolean("offhandPresent", true);
+                // offhandState=1 means a non-empty payload is present; 0 means
+                // the collected offhand is empty. The marker is mandatory.
+                if (!ItemStackCompat.isEmpty(data.getOffhand())) {
+                    c.putByte("offhandState", (byte) 1);
                     c.putByteArray("offhand", ItemStackCompat.serialize(data.getOffhand()));
                 } else {
-                    c.putBoolean("offhandPresent", false);
+                    c.putByte("offhandState", (byte) 0);
                 }
             }
             case "ENDER_CHEST" -> {
-                // P1 (issue #58): symmetric with INVENTORY's offhandPresent flag.
+                // Symmetric with INVENTORY's offhandState marker.
                 // Without this, a component payload produced when
                 // data.getEnderChest() == null (collect path skipped) would not
                 // write the enderChest field at all, and deserialize would leave
                 // the baseline Blob's stale enderChest in place. The present
                 // flag distinguishes "explicitly empty" from "no data".
                 if (data.getEnderChest() != null) {
-                    c.putBoolean("enderChestPresent", true);
-                    c.put("enderChest", toItemStackList(data.getEnderChest()));
+                    c.putByte("enderChestState", (byte) 1);
+                    c.putByteArray("enderChest",
+                        ItemStackCompat.serializeItems(data.getEnderChest()));
                 } else {
-                    c.putBoolean("enderChestPresent", false);
+                    c.putByte("enderChestState", (byte) 0);
                 }
             }
             case "VITALS" -> {
@@ -621,11 +627,6 @@ public class PlayerDataSerializer {
                 return null;
             }
         }
-        // Mark this component as present (collected) even if empty.
-        // This distinguishes "component was collected but is empty" (e.g. no
-        // potion effects) from "component was not collected at all" (null).
-        // On deserialize, _present=true with empty fields means "clear target".
-        c.putBoolean("_present", true);
         return c;
     }
 
@@ -635,42 +636,26 @@ public class PlayerDataSerializer {
     private static void deserializeComponentFields(String name, CompoundTag c, PlayerData data) throws IOException {
         switch (name) {
             case "INVENTORY" -> {
-                if (c.get("inventory") instanceof ListTag inv) data.setInventory(fromItemStackList(inv));
-                if (c.get("armor") instanceof ListTag arm) data.setArmor(fromItemStackList(arm));
-                // offhandPresent gates whether the offhand field is meaningful.
-                // See serializeComponentFields() for the rationale: without this
-                // flag, a player who cleared their offhand would have no offhand
-                // field written, and the baseline Blob's stale offhand item
-                // would silently persist on next load.
-                //
-                // The current serializer ALWAYS writes offhandPresent (true or
-                // false), so an absent flag means the component was not produced
-                // by the current code path. Clean-slate: treat that as a corrupt
-                // component rather than silently preserving the baseline Blob's
-                // offhand (which could re-apply a stale item the source cleared).
-                if (c.get("offhandPresent") == null) {
-                    throw new IOException("INVENTORY component missing 'offhandPresent' flag "
-                        + "— unsupported/legacy component payload");
+                if (c.get("inventory") != null) {
+                    data.setInventory(readBulkItems(c, "inventory"));
                 }
-                if (c.getBoolean("offhandPresent")) {
-                    data.setOffhand(ItemStackCompat.deserialize(c.getByteArray("offhand")));
+                if (c.get("armor") != null) {
+                    data.setArmor(readBulkItems(c, "armor"));
+                }
+                // The mandatory state marker distinguishes an empty offhand
+                // from a missing/corrupt component field.
+                if (requireState(c, "offhandState") == 1) {
+                    data.setOffhand(readSingleItem(c, "offhand"));
                 } else {
                     // Explicit empty state — clear the offhand slot.
                     data.setOffhand(null);
                 }
             }
             case "ENDER_CHEST" -> {
-                // P1 (issue #58): the current serializer ALWAYS writes
-                // enderChestPresent (true or false). An absent flag means the
-                // component was produced by a legacy code path — treat that as
-                // a corrupt/unsupported component rather than silently
-                // preserving the baseline Blob's stale enderChest.
-                if (c.get("enderChestPresent") == null) {
-                    throw new IOException("ENDER_CHEST component missing 'enderChestPresent' flag "
-                        + "— unsupported/legacy component payload");
-                }
-                if (c.getBoolean("enderChestPresent")) {
-                    if (c.get("enderChest") instanceof ListTag ec) data.setEnderChest(fromItemStackList(ec));
+                // The mandatory state marker distinguishes an uncollected
+                // ender chest from a present fixed-slot bulk payload.
+                if (requireState(c, "enderChestState") == 1) {
+                    data.setEnderChest(readBulkItems(c, "enderChest"));
                 } else {
                     // Explicit empty state — clear the ender chest.
                     data.setEnderChest(null);
@@ -691,7 +676,7 @@ public class PlayerDataSerializer {
                 data.setTotalExperience(c.getInt("totalExperience"));
             }
             case "POTION_EFFECTS" -> {
-                // If _present=true, always set effects (empty list = clear).
+                // The component envelope proves collection; empty means clear.
                 // This handles the case where a player's potion effects were
                 // removed — the empty component payload must clear the old state.
                 java.util.List<PlayerData.PotionEffectData> effects = new java.util.ArrayList<>();
@@ -735,7 +720,7 @@ public class PlayerDataSerializer {
                 data.setAllowFlight(c.getBoolean("allowFlight"));
             }
             case "ADVANCEMENTS" -> {
-                // _present=true means always set (empty map = clear)
+                // The component envelope proves collection; empty means clear.
                 java.util.Map<String, java.util.Map<String, Long>> advs = new java.util.HashMap<>();
                 if (c.get("advancements") instanceof CompoundTag a) {
                     for (String key : a.keySet()) {

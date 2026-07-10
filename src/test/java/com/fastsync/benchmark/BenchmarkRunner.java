@@ -33,7 +33,8 @@ public class BenchmarkRunner {
                 .include(ChecksumBenchmark.class.getSimpleName())
                 .include(StreamEventBenchmark.class.getSimpleName())
                 .include(LatencyTrackerBenchmark.class.getSimpleName())
-                .include(ComponentDirtyMaskBenchmark.class.getSimpleName());
+                .include(ComponentDirtyMaskBenchmark.class.getSimpleName())
+                .include(InventoryEnvelopeBenchmark.class.getSimpleName());
         } else {
             for (String include : args) builder.include(include);
         }

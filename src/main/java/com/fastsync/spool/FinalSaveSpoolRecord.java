@@ -7,7 +7,8 @@ import java.util.UUID;
  * the final-save executor queue was full.
  *
  * <p>Stores the compressed Blob (not PlayerData) so replay does not need
- * Bukkit API access and is not affected by serialization format changes.
+ * Bukkit API access. The envelope version is intentionally tied to the player
+ * payload generation so an old Blob can never be replayed into a new schema.
  */
 public record FinalSaveSpoolRecord(
     int formatVersion,
@@ -24,5 +25,6 @@ public record FinalSaveSpoolRecord(
     int attempts,
     String lastError
 ) {
-    public static final int CURRENT_FORMAT = 2;
+    /** Generation 3 carries only bulk-item player payloads. */
+    public static final int CURRENT_FORMAT = 3;
 }

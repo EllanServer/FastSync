@@ -29,6 +29,8 @@ cluster-id: "survival-main"
 # When enabled, enforces strict safety checks:
 # - require-redis: Redis must be enabled and healthy (no DB polling fallback)
 production:
+  # Strict mode fails closed on unsafe save/WAL/snapshot settings, unresolved
+  # startup WAL, and non-durable MySQL redo/binlog settings.
   enabled: false
   require-redis: true
 
@@ -55,7 +57,9 @@ final-save:
     replay-on-startup: true
     replay-interval-ticks: 100
     replay-batch-size: 64
-    retain-failed-days: 7
+    # 0 retains failed records forever. These records may be the only copy of
+    # an unmerged final state and should be removed only after manual recovery.
+    retain-failed-days: 0
 
 # ------------------------------------------------------------
 # Database Settings
@@ -195,8 +199,8 @@ sync:
   lock-timeout-kick-message: "&c[FastSync] Your data is still being saved by another server. Please try reconnecting in a few seconds."
 
   # Whether to save player data periodically (in addition to on quit)
-  periodic-save: false
-  periodic-save-interval-seconds: 300
+  periodic-save: true
+  periodic-save-interval-seconds: 60
 
   # Batch size for periodic saves (number of players saved per tick).
   # Lower this if the async executor pool is small; the async executor pool
@@ -356,13 +360,15 @@ snapshot:
   backup-frequency-ms: 14400000
 
   # When to create a snapshot on a successful save.
-  #   "never"  - (default) no snapshots on save. Conflict-driven snapshots
+  #   "never"  - no snapshots on save. Conflict-driven snapshots
   #              created by ConflictManager are STILL created unconditionally,
   #              so conflict recovery is never lost.
   #   "always" - create a snapshot on every successful save (high write amplification).
   #   Comma-separated cause list, e.g. "death,disconnect,shutdown,world_save"
   #              - only snapshot when the save cause matches one listed.
-  save-trigger: "never"
+  # The safe default captures completed sessions while the 4-hour frequency
+  # limit above bounds write amplification.
+  save-trigger: "disconnect,shutdown"
 
 # ------------------------------------------------------------
 # Compression Settings
@@ -389,8 +395,8 @@ compression:
 # ------------------------------------------------------------
 serialization:
   # Format version (stored in the first byte of serialized data).
-  # Managed by FastSync; v2 reads both legacy v1 LZ4 and v2 LZ4/ZSTD blobs.
-  format-version: 2
+  # Managed by FastSync; only v3 is accepted. Legacy blobs fail closed.
+  format-version: 3
 
   # Decompression bounds — guard against corrupted / poisoned DB blobs
   # triggering OOM (or NegativeArraySize) on the login thread. The unwrap

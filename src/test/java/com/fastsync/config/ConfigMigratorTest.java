@@ -35,7 +35,7 @@ class ConfigMigratorTest {
 
         assertEquals(3, version);
         assertEquals(3, migrated.getInt("config_version"));
-        assertEquals(2, migrated.getInt("serialization.format-version"));
+        assertEquals(3, migrated.getInt("serialization.format-version"));
         assertEquals("keep-me", migrated.getString("server-name"));
     }
 }

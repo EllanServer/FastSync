@@ -1,6 +1,7 @@
 package com.fastsync.log;
 
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -8,9 +9,13 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -52,12 +57,12 @@ import java.util.logging.Logger;
  *         - UTF detail
  *         - long timestamp
  *       </pre>
- *   <li><b>Append-only:</b> writes use {@code StandardOpenOption.APPEND},
- *       so the file only grows. {@link #prune} compacts by rewriting.</li>
- *   <li><b>Durability:</b> each append flushes to the OS via
- *       {@code OutputStream.flush()}. Full {@code fsync} is not called on every
- *       write (performance); the OS page cache provides crash consistency for
- *       most scenarios, and the SQL database remains the source of truth.</li>
+ *   <li><b>Append-only:</b> writes use cached {@link FileChannel}s opened with
+ *       {@code APPEND}. An access-ordered cache keeps at most 128 descriptors;
+ *       {@link #prune} closes the player's channel before rewriting.</li>
+ *   <li><b>Durability:</b> records are written directly to the channel without
+ *       a userspace buffer. Full {@code fsync} is not called on every audit
+ *       entry; the SQL database remains the source of truth.</li>
  *   <li><b>Per-session seq:</b> sequence numbers are allocated by an
  *       {@link AtomicLong} per UUID, starting at 1. They reset on restart —
  *       the on-disk log retains the full audit trail, but new seqs only need
@@ -77,6 +82,7 @@ public class FileOperationLogManager {
 
     private static final String PLAYER_LOG_DIR = "player-log";
     private static final String FILE_SUFFIX = ".log";
+    private static final int MAX_OPEN_APPEND_CHANNELS = 128;
 
     private final Path dataDir;
     private final Path playerLogRoot;
@@ -108,6 +114,15 @@ public class FileOperationLogManager {
 
     /** Per-UUID monotonic sequence counter (session-scoped, starts at 0). */
     private final ConcurrentHashMap<UUID, AtomicLong> seqCounters = new ConcurrentHashMap<>();
+
+    /**
+     * Access-ordered channel cache. The append executor has one writer thread,
+     * while prune/close coordinate through the same UUID lock before removing
+     * a channel. Bounding the cache prevents one descriptor per known player.
+     */
+    private final Object channelCacheLock = new Object();
+    private final LinkedHashMap<UUID, FileChannel> appendChannels =
+        new LinkedHashMap<>(16, 0.75f, true);
 
     /** Number of queued log entries dropped due to append queue saturation. */
     private final AtomicLong droppedCount = new AtomicLong();
@@ -160,7 +175,8 @@ public class FileOperationLogManager {
         Files.createDirectories(playerLogRoot);
         initialized = true;
         logger.info("[OpLog] File operation log enabled (dir=" + playerLogRoot
-            + ", retention=" + retention + ", executor=dedicated single-thread bounded).");
+            + ", retention=" + retention + ", executor=dedicated single-thread bounded"
+            + ", maxOpenChannels=" + MAX_OPEN_APPEND_CHANNELS + ").");
     }
 
     public boolean isEnabled() {
@@ -266,13 +282,72 @@ public class FileOperationLogManager {
 
         Path path = getLogPath(uuid);
         synchronized (getLock(uuid)) {
-            try (var out = new DataOutputStream(new BufferedOutputStream(
-                    Files.newOutputStream(path,
-                        StandardOpenOption.CREATE,
-                        StandardOpenOption.APPEND)))) {
-                writeRecord(out, stamped);
-                out.flush();
+            try {
+                FileChannel channel = getAppendChannel(uuid, path);
+                ByteBuffer frame = ByteBuffer.wrap(serializeFramedRecord(stamped));
+                while (frame.hasRemaining()) {
+                    channel.write(frame);
+                }
+            } catch (IOException e) {
+                closeAppendChannel(uuid);
+                throw e;
             }
+        }
+    }
+
+    private FileChannel getAppendChannel(UUID uuid, Path path) throws IOException {
+        synchronized (channelCacheLock) {
+            FileChannel existing = appendChannels.get(uuid);
+            if (existing != null && existing.isOpen()) {
+                return existing;
+            }
+            if (existing != null) {
+                appendChannels.remove(uuid);
+            }
+
+            FileChannel opened = FileChannel.open(path,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.APPEND);
+            appendChannels.put(uuid, opened);
+            evictAppendChannelsIfNeeded();
+            return opened;
+        }
+    }
+
+    private void evictAppendChannelsIfNeeded() {
+        while (appendChannels.size() > MAX_OPEN_APPEND_CHANNELS) {
+            var iterator = appendChannels.entrySet().iterator();
+            Map.Entry<UUID, FileChannel> eldest = iterator.next();
+            iterator.remove();
+            closeChannel(eldest.getKey(), eldest.getValue());
+        }
+    }
+
+    private void closeAppendChannel(UUID uuid) {
+        synchronized (channelCacheLock) {
+            FileChannel channel = appendChannels.remove(uuid);
+            if (channel != null) {
+                closeChannel(uuid, channel);
+            }
+        }
+    }
+
+    private void closeAllAppendChannels() {
+        synchronized (channelCacheLock) {
+            for (Map.Entry<UUID, FileChannel> entry : appendChannels.entrySet()) {
+                closeChannel(entry.getKey(), entry.getValue());
+            }
+            appendChannels.clear();
+        }
+    }
+
+    private void closeChannel(UUID uuid, FileChannel channel) {
+        try {
+            channel.close();
+        } catch (IOException e) {
+            logger.log(Level.WARNING,
+                "[OpLog] Failed to close append channel for " + uuid, e);
         }
     }
 
@@ -314,6 +389,8 @@ public class FileOperationLogManager {
 
     private void pruneSync(UUID uuid, int keepCount) throws IOException {
         synchronized (getLock(uuid)) {
+            // Windows cannot atomically replace a file with an open channel.
+            closeAppendChannel(uuid);
             Path path = getLogPath(uuid);
             if (!Files.exists(path)) {
                 return;
@@ -337,7 +414,7 @@ public class FileOperationLogManager {
                         StandardOpenOption.CREATE,
                         StandardOpenOption.TRUNCATE_EXISTING)))) {
                 for (OperationLog log : keep) {
-                    writeRecord(out, log);
+                    out.write(serializeFramedRecord(log));
                 }
                 out.flush();
             }
@@ -386,23 +463,28 @@ public class FileOperationLogManager {
         return all;
     }
 
-    private void writeRecord(DataOutputStream out, OperationLog log) throws IOException {
-        var baos = new java.io.ByteArrayOutputStream();
-        var inner = new DataOutputStream(baos);
-        inner.writeLong(log.seq());
-        inner.writeUTF(log.uuid() == null ? "" : log.uuid().toString());
-        inner.writeUTF(log.type() == null ? "" : log.type().name());
-        inner.writeUTF(log.serverName() == null ? "" : log.serverName());
-        inner.writeLong(log.fencingToken());
-        inner.writeLong(log.version());
-        inner.writeInt(log.dataSize());
-        inner.writeUTF(log.detail() == null ? "" : log.detail());
-        inner.writeLong(log.timestamp());
-        inner.flush();
+    private byte[] serializeFramedRecord(OperationLog log) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(192);
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeInt(0); // patched after the payload has been written
+            out.writeLong(log.seq());
+            out.writeUTF(log.uuid() == null ? "" : log.uuid().toString());
+            out.writeUTF(log.type() == null ? "" : log.type().name());
+            out.writeUTF(log.serverName() == null ? "" : log.serverName());
+            out.writeLong(log.fencingToken());
+            out.writeLong(log.version());
+            out.writeInt(log.dataSize());
+            out.writeUTF(log.detail() == null ? "" : log.detail());
+            out.writeLong(log.timestamp());
+        }
 
-        byte[] payload = baos.toByteArray();
-        out.writeInt(payload.length);
-        out.write(payload);
+        byte[] frame = bytes.toByteArray();
+        int payloadLength = frame.length - Integer.BYTES;
+        frame[0] = (byte) (payloadLength >>> 24);
+        frame[1] = (byte) (payloadLength >>> 16);
+        frame[2] = (byte) (payloadLength >>> 8);
+        frame[3] = (byte) payloadLength;
+        return frame;
     }
 
     private OperationLog deserializeRecord(DataInputStream in) {
@@ -458,6 +540,7 @@ public class FileOperationLogManager {
             Thread.currentThread().interrupt();
         }
 
+        closeAllAppendChannels();
         appendLocks.clear();
         seqCounters.clear();
         logger.info("[OpLog] File operation log closed.");

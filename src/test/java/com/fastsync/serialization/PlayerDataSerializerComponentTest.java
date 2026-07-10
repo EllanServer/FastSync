@@ -138,7 +138,9 @@ class PlayerDataSerializerComponentTest {
         // value must surface as an IOException rather than silently falling
         // back to SURVIVAL.
         net.momirealms.sparrow.nbt.CompoundTag root = net.momirealms.sparrow.nbt.NBT.createCompound();
+        root.putInt("_format", 3);
         root.putString("gameMode", "NOT_A_REAL_GAMEMODE");
+        root.putByte("potionEffectsState", (byte) 0);
         root.putLong("version", 1L);
         byte[] bytes = net.momirealms.sparrow.nbt.NBT.toBytes(root);
 
@@ -148,9 +150,9 @@ class PlayerDataSerializerComponentTest {
     @Test
     void testGameModeComponentRejectsUnknownGameModeString() throws IOException {
         net.momirealms.sparrow.nbt.CompoundTag wrapper = net.momirealms.sparrow.nbt.NBT.createCompound();
+        wrapper.putInt("_format", 3);
         net.momirealms.sparrow.nbt.CompoundTag inner = net.momirealms.sparrow.nbt.NBT.createCompound();
         inner.putString("gameMode", "BOGUS");
-        inner.putBoolean("_present", true);
         wrapper.put("GAME_MODE", inner);
         byte[] bytes = net.momirealms.sparrow.nbt.NBT.toBytes(wrapper);
 
@@ -236,14 +238,11 @@ class PlayerDataSerializerComponentTest {
 
     @Test
     void testEmptyComponentProducesPresentPayload() throws IOException {
-        // Phase 3: empty components must produce a valid payload with _present=true,
-        // NOT null. This ensures that "player has no potion effects" is distinguishable
-        // from "potion effects component was not collected". Without this, removing
-        // all potion effects would not clear the old state on the target server.
+        // Empty components still produce a valid, versioned component envelope.
         PlayerData empty = new PlayerData();
         byte[] bytes = PlayerDataSerializer.serializeComponent("PDC", empty);
-        assertNotNull(bytes, "Empty PDC should produce a _present payload, not null");
-        assertTrue(bytes.length > 0, "Empty PDC payload should be non-empty (contains _present marker)");
+        assertNotNull(bytes, "Empty PDC should produce a component payload, not null");
+        assertTrue(bytes.length > 0, "Empty PDC payload should contain its envelope");
 
         // Deserialize should clear the target PDC (set to empty map)
         PlayerData target = new PlayerData();
@@ -278,6 +277,7 @@ class PlayerDataSerializerComponentTest {
     void testDeserializeMissingComponentRootFailsClosed() throws IOException {
         net.momirealms.sparrow.nbt.CompoundTag wrapper =
             net.momirealms.sparrow.nbt.NBT.createCompound();
+        wrapper.putInt("_format", 3);
         wrapper.put("FOOD", net.momirealms.sparrow.nbt.NBT.createCompound());
         byte[] bytes = net.momirealms.sparrow.nbt.NBT.toBytes(wrapper);
 
@@ -286,7 +286,7 @@ class PlayerDataSerializerComponentTest {
     }
 
     @Test
-    void testDeserializeMissingPresenceMarkerFailsClosed() throws IOException {
+    void testDeserializeMissingFormatMarkerFailsClosed() throws IOException {
         net.momirealms.sparrow.nbt.CompoundTag wrapper =
             net.momirealms.sparrow.nbt.NBT.createCompound();
         net.momirealms.sparrow.nbt.CompoundTag inner =
@@ -304,21 +304,22 @@ class PlayerDataSerializerComponentTest {
     void inventoryComponentRejectsNonByteArrayItemTags() throws IOException {
         net.momirealms.sparrow.nbt.CompoundTag wrapper =
             net.momirealms.sparrow.nbt.NBT.createCompound();
+        wrapper.putInt("_format", 3);
         net.momirealms.sparrow.nbt.CompoundTag inventory =
             net.momirealms.sparrow.nbt.NBT.createCompound();
         net.momirealms.sparrow.nbt.ListTag invalidItems =
             net.momirealms.sparrow.nbt.NBT.createList();
         invalidItems.add(net.momirealms.sparrow.nbt.NBT.createString("not-an-item-payload"));
         inventory.put("inventory", invalidItems);
-        inventory.putBoolean("offhandPresent", false);
-        inventory.putBoolean("_present", true);
+        inventory.putByte("offhandState", (byte) 0);
         wrapper.put("INVENTORY", inventory);
 
         byte[] bytes = net.momirealms.sparrow.nbt.NBT.toBytes(wrapper);
 
         ItemSerializationException error = assertThrows(ItemSerializationException.class,
             () -> PlayerDataSerializer.deserializeComponent("INVENTORY", bytes, new PlayerData()));
-        assertTrue(error.getMessage().contains("slot 0"));
+        assertTrue(error.getMessage().contains("inventory"));
+        assertTrue(error.getMessage().contains("bulk"));
         assertTrue(error.getMessage().contains("ByteArrayTag"));
     }
 
@@ -390,7 +391,7 @@ class PlayerDataSerializerComponentTest {
         PlayerData empty = new PlayerData();
         // Ensure potion effects is empty (default)
         byte[] bytes = PlayerDataSerializer.serializeComponent("POTION_EFFECTS", empty);
-        assertNotNull(bytes, "Empty POTION_EFFECTS should produce a _present payload");
+        assertNotNull(bytes, "Empty POTION_EFFECTS should produce a component payload");
 
         // Set up a target with old effects
         PlayerData target = new PlayerData();

@@ -1,6 +1,7 @@
 package com.fastsync.spool;
 
 import com.fastsync.database.DatabaseManager;
+import com.fastsync.serialization.CompressionUtil;
 import org.bukkit.plugin.Plugin;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -68,6 +69,51 @@ class FinalSaveSpoolTest {
     }
 
     @Test
+    void recoversCompleteAppendTempLeftByCrash() throws Exception {
+        FinalSaveSpool spool = spool(tempDir, 10, 1_000_000, 7);
+        UUID uuid = UUID.randomUUID();
+        spool.append(encoded(uuid, 4, System.currentTimeMillis()));
+        Path committed = spool.listPending(1).getFirst();
+        Path orphan = committed.resolveSibling(
+            committed.getFileName() + "." + UUID.randomUUID() + ".tmp");
+        Files.move(committed, orphan);
+
+        FinalSaveSpool reopened = spool(tempDir, 10, 1_000_000, 7);
+
+        assertFalse(Files.exists(orphan));
+        assertEquals(1, reopened.getPendingCount());
+        assertEquals(uuid, reopened.read(reopened.listPending(1).getFirst()).uuid());
+    }
+
+    @Test
+    void refusesToIgnoreCorruptAppendTemp() throws Exception {
+        Path pending = tempDir.resolve("pending");
+        Files.createDirectories(pending);
+        Path orphan = pending.resolve(
+            "broken.fspool." + UUID.randomUUID() + ".tmp");
+        Files.write(orphan, new byte[]{1, 2, 3});
+
+        assertThrows(java.io.IOException.class,
+            () -> spool(tempDir, 10, 1_000_000, 7));
+        assertTrue(Files.exists(orphan),
+            "unrecoverable bytes must be preserved for operator inspection");
+    }
+
+    @Test
+    void removesAtomicMoveProbeDestinationLeftByCrash() throws Exception {
+        Path pending = tempDir.resolve("pending");
+        Files.createDirectories(pending);
+        Path probe = pending.resolve(".atomic_probe." + UUID.randomUUID() + ".fspool");
+        Files.writeString(probe, "FASTSYNC_ATOMIC_MOVE_PROBE");
+
+        FinalSaveSpool reopened = spool(tempDir, 10, 1_000_000, 7);
+
+        assertFalse(Files.exists(probe));
+        assertEquals(0, reopened.getPendingCount());
+        assertTrue(reopened.listPending(10).isEmpty());
+    }
+
+    @Test
     void enforcesLimitsAndReleasesCapacityAfterMove() throws Exception {
         FinalSaveSpool spool = spool(tempDir, 1, 1_000_000, 7);
         spool.append(encoded(UUID.randomUUID(), 1, System.currentTimeMillis()));
@@ -112,7 +158,28 @@ class FinalSaveSpoolTest {
     }
 
     @Test
-    void readsLegacyV1RecordAndRejectsUnboundedBlobLength() throws Exception {
+    void expiresAppliedWalSoDoneDirectoryIsBounded() throws Exception {
+        FinalSaveSpool spool = spool(tempDir, 10, 1_000_000, 7);
+        spool.append(encoded(UUID.randomUUID(), 1, System.currentTimeMillis()));
+        spool.moveToDone(spool.listPending(1).getFirst());
+
+        Path doneDir = tempDir.resolve("done");
+        try (var files = Files.list(doneDir)) {
+            for (Path file : files.toList()) {
+                Files.setLastModifiedTime(file,
+                    FileTime.from(Instant.now().minus(2, ChronoUnit.DAYS)));
+            }
+        }
+
+        spool.cleanupExpiredDone();
+
+        try (var files = Files.list(doneDir)) {
+            assertEquals(0, files.count());
+        }
+    }
+
+    @Test
+    void rejectsLegacyRecordAndUnboundedBlobLength() throws Exception {
         Path pending = tempDir.resolve("pending");
         Files.createDirectories(pending);
         UUID uuid = UUID.randomUUID();
@@ -120,10 +187,9 @@ class FinalSaveSpoolTest {
         writeV1(legacy, uuid, 3);
 
         FinalSaveSpool spool = spool(tempDir, 10, 1_000_000, 7);
-        FinalSaveSpoolRecord record = spool.read(legacy);
-        assertEquals(1, record.formatVersion());
-        assertEquals(0, record.attempts());
-        assertEquals(3, record.expectedVersion());
+        java.io.IOException legacyError = assertThrows(
+            java.io.IOException.class, () -> spool.read(legacy));
+        assertTrue(legacyError.getMessage().contains("legacy player payloads"));
 
         Path corrupt = pending.resolve("corrupt.fspool");
         writeHeaderWithBlobLength(corrupt, Integer.MAX_VALUE);
@@ -151,7 +217,7 @@ class FinalSaveSpoolTest {
     }
 
     @Test
-    void replayPersistsRetriesAndStopsAfterConfiguredMaximum() throws Exception {
+    void replayPersistsRetriesAndBlocksRollbackAfterConfiguredMaximum() throws Exception {
         FinalSaveSpool spool = spool(tempDir, 10, 1_000_000, 7);
         UUID uuid = UUID.randomUUID();
         spool.append(encoded(uuid, 1, System.currentTimeMillis()));
@@ -161,10 +227,13 @@ class FinalSaveSpoolTest {
         when(database.saveDataAndReleaseLockClearComponents(
             eq(uuid), any(), anyLong(), anyLong(), eq(7L), eq("server-a"), eq("session-a")))
             .thenReturn(false);
-        when(database.getLockState(uuid))
-            .thenReturn(new DatabaseManager.LockState(2, 7, "server-a", "session-a", true))
-            .thenReturn(new DatabaseManager.LockState(3, 7, "server-a", "session-a", true))
-            .thenReturn(new DatabaseManager.LockState(4, 7, "server-a", "session-a", true));
+        when(database.getFinalSaveState(uuid))
+            .thenReturn(new DatabaseManager.FinalSaveState(
+                2, 7, "server-a", "session-a", -1, null, true))
+            .thenReturn(new DatabaseManager.FinalSaveState(
+                3, 7, "server-a", "session-a", -1, null, true))
+            .thenReturn(new DatabaseManager.FinalSaveState(
+                4, 7, "server-a", "session-a", -1, null, true));
         FinalSaveReplayService replay = replay(spool, database);
 
         invokeReplayBatch(replay);
@@ -178,10 +247,126 @@ class FinalSaveSpoolTest {
         assertEquals(3, secondRetry.expectedVersion());
 
         invokeReplayBatch(replay);
-        assertEquals(0, spool.getPendingCount());
-        assertEquals(1, spool.getFailedCount());
+        assertEquals(1, spool.getPendingCount(),
+            "ambiguous newest state must remain pending instead of being discarded");
+        assertEquals(0, spool.getFailedCount());
         verify(database, times(3)).saveDataAndReleaseLockClearComponents(
             eq(uuid), any(), anyLong(), anyLong(), eq(7L), eq("server-a"), eq("session-a"));
+    }
+
+    @Test
+    void replayRejectsCorruptPayloadBeforeDatabaseWrite() throws Exception {
+        FinalSaveSpool spool = spool(tempDir, 10, 1_000_000, 7);
+        UUID uuid = UUID.randomUUID();
+        byte[] wrapped = CompressionUtil.wrap(new byte[]{1, 2, 3}, 0);
+        spool.append(new EncodedFinalSave(
+            uuid, "cluster-a", "server-a", "session-a", 1, 7,
+            DatabaseManager.computeChecksum(new byte[]{9, 9, 9}),
+            wrapped, "QUIT", System.currentTimeMillis()));
+
+        DatabaseManager database = mock(DatabaseManager.class);
+        when(database.getClusterId()).thenReturn("cluster-a");
+
+        invokeReplayBatch(replay(spool, database));
+
+        assertEquals(1, spool.getPendingCount());
+        assertEquals(0, spool.getFailedCount());
+        verify(database, never()).saveDataAndReleaseLockClearComponents(
+            any(), any(), anyLong(), anyLong(), anyLong(), any(), any());
+    }
+
+    @Test
+    void replayRecognizesCommitCompletedBeforeWalArchive() throws Exception {
+        FinalSaveSpool spool = spool(tempDir, 10, 1_000_000, 7);
+        UUID uuid = UUID.randomUUID();
+        spool.append(encoded(uuid, 1, System.currentTimeMillis()));
+        FinalSaveSpoolRecord record = spool.read(spool.listPending(1).getFirst());
+
+        DatabaseManager database = mock(DatabaseManager.class);
+        when(database.getClusterId()).thenReturn("cluster-a");
+        when(database.saveDataAndReleaseLockClearComponents(
+            eq(uuid), any(), anyLong(), eq(1L), eq(7L), eq("server-a"), eq("session-a")))
+            .thenReturn(false);
+        when(database.getFinalSaveState(uuid)).thenReturn(
+            new DatabaseManager.FinalSaveState(
+                2, 7, null, null, record.checksum(), record.compressedBlob(), true));
+
+        invokeReplayBatch(replay(spool, database));
+
+        assertEquals(0, spool.getPendingCount());
+        assertEquals(0, spool.getFailedCount());
+    }
+
+    @Test
+    void ambiguousNewestRecordBlocksOlderRecordForSamePlayer() throws Exception {
+        FinalSaveSpool spool = spool(tempDir, 10, 1_000_000, 7);
+        UUID uuid = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        spool.append(encoded(uuid, 2, now));
+        spool.append(encoded(uuid, 1, now - 1_000));
+
+        DatabaseManager database = mock(DatabaseManager.class);
+        when(database.getClusterId()).thenReturn("cluster-a");
+        when(database.saveDataAndReleaseLockClearComponents(
+            eq(uuid), any(), anyLong(), anyLong(), eq(7L), eq("server-a"), eq("session-a")))
+            .thenReturn(false);
+        when(database.getFinalSaveState(uuid))
+            .thenReturn(new DatabaseManager.FinalSaveState(
+                2, 7, "server-a", "session-a", -1, null, true));
+
+        invokeReplayBatch(replay(spool, database));
+
+        assertEquals(2, spool.getPendingCount());
+        verify(database, times(1)).saveDataAndReleaseLockClearComponents(
+            eq(uuid), any(), anyLong(), anyLong(), eq(7L), eq("server-a"), eq("session-a"));
+    }
+
+    @Test
+    void startupReplayDrainsCommittedRecordsBeforeLoginGate() throws Exception {
+        FinalSaveSpool spool = spool(tempDir, 10, 1_000_000, 7);
+        UUID uuid = UUID.randomUUID();
+        spool.append(encoded(uuid, 1, System.currentTimeMillis()));
+
+        DatabaseManager database = mock(DatabaseManager.class);
+        when(database.getClusterId()).thenReturn("cluster-a");
+        when(database.saveDataAndReleaseLockClearComponents(
+            eq(uuid), any(), anyLong(), eq(1L), eq(7L), eq("server-a"), eq("session-a")))
+            .thenReturn(true);
+
+        FinalSaveReplayService.StartupReplayResult result =
+            replay(spool, database).replayPendingOnStartup();
+
+        assertTrue(result.isClean());
+        assertEquals(1, result.initialPending());
+        assertEquals(0, result.remainingPending());
+        assertEquals(0, spool.getPendingCount());
+    }
+
+    @Test
+    void startupReplayContinuesAfterSameSessionVersionRewrite() throws Exception {
+        FinalSaveSpool spool = spool(tempDir, 10, 1_000_000, 7);
+        UUID uuid = UUID.randomUUID();
+        spool.append(encoded(uuid, 1, System.currentTimeMillis()));
+
+        DatabaseManager database = mock(DatabaseManager.class);
+        when(database.getClusterId()).thenReturn("cluster-a");
+        when(database.saveDataAndReleaseLockClearComponents(
+            eq(uuid), any(), anyLong(), anyLong(), eq(7L), eq("server-a"), eq("session-a")))
+            .thenReturn(false, true);
+        when(database.getFinalSaveState(uuid)).thenReturn(
+            new DatabaseManager.FinalSaveState(
+                2, 7, "server-a", "session-a", -1, null, true));
+
+        FinalSaveReplayService.StartupReplayResult result =
+            replay(spool, database).replayPendingOnStartup();
+
+        assertTrue(result.isClean());
+        assertEquals(2, result.batches());
+        assertEquals(0, spool.getPendingCount());
+        verify(database).saveDataAndReleaseLockClearComponents(
+            eq(uuid), any(), anyLong(), eq(1L), eq(7L), eq("server-a"), eq("session-a"));
+        verify(database).saveDataAndReleaseLockClearComponents(
+            eq(uuid), any(), anyLong(), eq(2L), eq(7L), eq("server-a"), eq("session-a"));
     }
 
     private FinalSaveSpool spool(Path root, long maxFiles, long maxBytes, int retainDays)
@@ -189,10 +374,12 @@ class FinalSaveSpoolTest {
         return new FinalSaveSpool(LOGGER, root, false, maxFiles, maxBytes, retainDays);
     }
 
-    private EncodedFinalSave encoded(UUID uuid, long version, long createdAt) {
+    private EncodedFinalSave encoded(UUID uuid, long version, long createdAt) throws Exception {
+        byte[] raw = new byte[]{1, 2, 3, 4};
         return new EncodedFinalSave(
-            uuid, "cluster-a", "server-a", "session-a", version, 7, 9,
-            new byte[]{1, 2}, "QUIT", createdAt);
+            uuid, "cluster-a", "server-a", "session-a", version, 7,
+            DatabaseManager.computeChecksum(raw), CompressionUtil.wrap(raw, 0),
+            "QUIT", createdAt);
     }
 
     private FinalSaveReplayService replay(FinalSaveSpool spool, DatabaseManager database) {
@@ -216,7 +403,9 @@ class FinalSaveSpoolTest {
 
     private void writeHeaderWithBlobLength(Path file, int blobLength) throws Exception {
         try (var out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(file)))) {
-            writeCommonHeader(out, 1, UUID.randomUUID(), 1);
+            writeCommonHeader(out, FinalSaveSpoolRecord.CURRENT_FORMAT, UUID.randomUUID(), 1);
+            out.writeInt(0);
+            out.writeUTF("");
             out.writeInt(blobLength);
         }
     }

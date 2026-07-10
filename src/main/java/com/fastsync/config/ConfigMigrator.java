@@ -73,10 +73,10 @@ public class ConfigMigrator {
             }
         }
 
-        // v2 -> v3: correct the advertised wrapper format. Runtime v2 remains
-        // backward-readable with all v1 LZ4 blobs.
+        // v2 -> v3: move the wrapper marker to the current hard-gated storage
+        // generation. Legacy player blobs are intentionally not readable.
         if (currentVersion < 3) {
-            yaml.set("serialization.format-version", 2);
+            yaml.set("serialization.format-version", 3);
             changed = true;
         }
 

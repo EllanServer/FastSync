@@ -41,18 +41,20 @@
 
 | 层 | 技术 | 职责 |
 |---|---|---|
-| **序列化** | Sparrow-NBT + Paper `ItemStack.serializeAsBytes()` | 玩家数据 → NBT byte[]，无 base64/Kryo/Gson |
-| **压缩** | `lz4-java` + `zstd-jni` | NBT byte[] → 自描述 LZ4/ZSTD Blob；ZSTD JNI 保持原包名以保证 native linkage |
+| **序列化** | Sparrow-NBT + Paper `ItemStack.serializeItemsAsBytes()` | 整组物品直接写 NBT byte[]，无 String/base64/Kryo/Gson |
+| **压缩** | `lz4-java` + `zstd-jni` | NBT byte[] → v3 自描述 LZ4/ZSTD Blob；旧信封直接拒绝 |
 | **存储** | MySQL 8.0+ + jOOQ DSL + HikariCP | 乐观并发写入，`WHERE version=? AND fencing_token<=?` CAS |
 | **协调** | Redis 6.2+ + Redisson | RTopic 锁通知 + RStream 可靠事件 |
 | **日志** | 纯 Java NIO `FileChannel` | 每玩家独立 append-only 顺序文件日志 |
+
+Paper 的单物品 NBT 内含 Minecraft `DataVersion`，读取时由服务端 DFU 转换到当前版本；FastSync 额外使用统一的 v3 数据库、payload、压缩信封和 WAL 代际，不把 NBT 转成 String。参见 [Paper ItemStack 二进制 API](https://jd.papermc.io/paper/1.21.11/org/bukkit/inventory/ItemStack.html)。
 
 ### 安全模型
 
 核心安全边界在**数据库层**，不在 Redis：
 
 ```
-玩家登录 (AsyncPlayerPreLoginEvent)
+玩家登录 (AsyncPlayerPreLoginEvent，事件返回前阻塞登录)
   ↓
 loginLoadSemaphore.tryAcquire()  ← 登录背压
   ↓
@@ -62,11 +64,11 @@ acquireLock: INSERT ... ON DUPLICATE KEY UPDATE
   ↓
 loadPlayerData: SELECT data, version, checksum, ... FROM player_data
   ↓ decompress + deserialize
-applyPlayerData: 清空 → 写入背包/血量/经验/...
+applyPlayerData: 对启用组件执行完整替换
   ↓
 玩家退出 (PlayerQuitEvent)
   ↓
-finalSaveExecutor: CAS 写入 + 释放锁
+每 UUID 公平存储队列: CAS 写入 + 释放锁
   WHERE uuid=? AND version=? AND fencing_token=? AND locked_by=? AND lock_session_id=?
   ↓
 Redis RStream: 发布 PLAYER_CHECKOUT 事件 → 其他服务器收到通知
@@ -200,8 +202,8 @@ redis:
 | `lock-retry-interval-ms` | `300` | 锁重试间隔 |
 | `lock-max-retries` | `15` | 锁最大重试次数 |
 | `clear-before-apply` | `true` | 应用前清空（防复制） |
-| `periodic-save` | `false` | 周期保存开关 |
-| `periodic-save-interval-seconds` | `300` | 周期保存间隔 |
+| `periodic-save` | `true` | 周期保存开关；用于限制异常崩溃时的未落盘窗口 |
+| `periodic-save-interval-seconds` | `60` | 周期保存间隔 |
 | `periodic-save-batch-size` | `10` | 每批保存玩家数 |
 | `max-concurrent-loads` | `min(pool-size-3, 6)` | 最大并发登录加载 |
 | `save-on-death` | `false` | 死亡时保存 |
@@ -244,7 +246,7 @@ redis:
 | `enabled` | `true` | 冲突快照开关 |
 | `max-snapshots` | `16` | 每玩家最大快照数 |
 | `backup-frequency-ms` | `14400000` | `save-trigger` 命中后的每玩家最小快照间隔（4 小时；设为 0 不限频） |
-| `save-trigger` | `never` | `never` / `always` / 逗号分隔原因列表 |
+| `save-trigger` | `disconnect,shutdown` | `never` / `always` / 逗号分隔原因列表 |
 
 ### 集群 (`cluster-id`)
 
@@ -311,6 +313,8 @@ git submodule update --init --recursive
 
 ## 数据库表结构
 
+当前存储代际为 **v3**，使用 Paper 批量物品 NBT 格式，与 v2 不兼容。启动时发现旧 `schema_version` 会只读拒绝，不会迁移、覆盖或删除旧表；v1/v2 final-save WAL 也会保留并拒绝自动重放。升级时必须先停止所有 FastSync 节点，备份旧库并归档旧 WAL 目录，再切换到新的空数据库或 `table-prefix` 和新的空 WAL 目录；不要删除尚未人工恢复的旧 WAL，也不要让 v2/v3 节点同时写同一组表。
+
 ### `player_data` 表
 
 ```sql
@@ -353,19 +357,39 @@ CREATE TABLE fastsync_player_component (
 ### 推荐第一波配置
 
 ```yaml
+production:
+  enabled: true
+  require-redis: true
+
 redis:
   enabled: true
   streams-enabled: true
 
 sync:
   periodic-save: true
-  periodic-save-interval-seconds: 300
+  periodic-save-interval-seconds: 60
   dirty-tracking:
     enabled: true
   component-storage:
     enabled: true
   sync-location: false
+
+final-save:
+  spool:
+    enabled: true
+    fsync: true
+    replay-on-startup: true
+
+snapshot:
+  enabled: true
+  save-trigger: "disconnect,shutdown"
 ```
+
+生产模式会拒绝关闭周期保存、校验和、WAL fsync/启动回放、冲突快照或备份快照，也会在启动回放后仍有 pending/failed WAL 记录时拒绝开放登录。`retain-failed-days` 必须为 `0`（永久保留）；先完成恢复和留档，再由管理员清理记录，避免用新会话覆盖尚未恢复的最终状态。WAL 目录必须放在支持原子替换和目录 fsync 的本地文件系统（如 ext4/xfs），不要放在 NFS/CIFS/FUSE 网络挂载上。
+
+插件内快照不能替代数据库级灾备。生产模式要求 MySQL 使用 `innodb_flush_log_at_trx_commit=1`、`log_bin=ON` 和 `sync_binlog=1`，并校验 `serialization.max-wrapped-bytes` 小于当前会话 `max_allowed_packet` 且保留 64 KiB 协议余量。MySQL 8 的默认包上限通常是 64 MiB，旧版本常见的 4 MiB 不是 `LONGBLOB` 固有限制；FastSync 默认仍只允许 2.5 MiB wrapped payload。参见 [MySQL Packet Too Large](https://dev.mysql.com/doc/refman/8.0/en/packet-too-large.html)、[MySQL Backup and Recovery](https://dev.mysql.com/doc/refman/8.4/en/backup-and-recovery.html) 与 [Point-in-Time Recovery](https://dev.mysql.com/doc/refman/8.4/en/point-in-time-recovery-binlog.html)。
+
+安全边界：final-save WAL 保护已经进入最终保存流程的数据；若进程被强杀或整机断电，尚未到达周期保存点的纯内存变化仍可能暴露在最多 60 秒的窗口内。FastSync 当前不宣称整机故障下的绝对 RPO=0；要做到这一点，需要完整覆盖所有玩家变更的逐变更持久化日志，并复制到独立故障域。
 
 ### 上线前必须压测的 5 个场景
 
@@ -401,7 +425,7 @@ sync:
 
 ## 性能基准
 
-以下是 2026-06-29 性能 smoke test 的代表值；绝对值随 CPU/JIT 变化，CI 主要约束回归：
+以下是 2026-07-10 的本机代表值；绝对值随 CPU/JIT/文件系统变化，CI 主要约束回归：
 
 | 组件 | 256 KiB 压缩 / 解压 | 压缩率 |
 |------|----------------------|--------|
@@ -409,6 +433,8 @@ sync:
 | ZSTD level 3 | 697 / 944 MB/s | 38.9x |
 
 同轮 CRC32 为 7,601 MB/s，StreamEvent `toMap + fromMap` 为 250,314 ops/s。完整参数矩阵运行 `./gradlew jmhBenchmark`。
+
+操作日志复用最多 128 个 LRU `FileChannel` 后，单线程逐条提交从约 4,844 提升到 43,261 ops/s（约 8.9x），四线程提交约 84,929 ops/s。批量物品格式仅计算外层 NBT 包装时，36 槽在 256 B、4 KiB、64 KiB/槽下分别由 220,107 / 17,201 / 779 提升到 307,803 / 19,212 / 842 ops/s。Paper 的公开 bulk API 内部仍逐件调用 `serializeAsBytes()`；这些数字只代表 FastSync 外层从每槽 NBT tag 改为一个容器的收益，不代表物品 codec 次数下降。
 
 ## 常见问题
 
@@ -432,6 +458,9 @@ A: `plugins/FastSync/data/player-log/{uuid}.log`，每玩家独立 append-only �
 
 **Q: component-storage 可以关闭吗？**
 A: 可以。关闭只停止新组件写入；已有 bitmap overlay 仍会被读取，随后一次 full save 会安全折叠回 baseline Blob，不会回滚到旧数据。
+
+**Q: 为什么不把玩家数据改成 Protobuf？**
+A: 物品主体已经是 Paper/Minecraft 原生二进制 NBT，外套 Protobuf 不会消除 NBT 编码，只会增加一层 schema 和运行时。Protobuf 更适合 Tachyon 那类 gRPC 自定义组件协议；FastSync 当前直接批量编码物品并写入 `LONGBLOB`。
 
 ## 致谢
 

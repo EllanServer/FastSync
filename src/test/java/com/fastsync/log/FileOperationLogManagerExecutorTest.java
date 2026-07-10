@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -172,6 +173,47 @@ class FileOperationLogManagerExecutorTest {
 
         assertTrue(appendFuture.isDone(),
             "In-flight append must be done after close() returned (close must drain the executor)");
+    }
+
+    @Test
+    void pruneClosesCachedChannelAndNextAppendReopensIt() throws Exception {
+        manager = new FileOperationLogManager(tempDir, 100);
+        manager.initialize();
+        UUID uuid = UUID.randomUUID();
+
+        for (int i = 0; i < 5; i++) {
+            manager.append(new OperationLog(
+                i, uuid, OperationType.SAVE, "test-server",
+                1L, i, 100, "before-" + i, System.currentTimeMillis())).join();
+        }
+        manager.prune(uuid, 2);
+        manager.append(new OperationLog(
+            6L, uuid, OperationType.SAVE, "test-server",
+            1L, 6L, 100, "after-prune", System.currentTimeMillis())).join();
+
+        java.util.List<OperationLog> history = manager.queryHistory(uuid, 10);
+        assertEquals(3, history.size());
+        assertEquals("after-prune", history.getFirst().detail());
+    }
+
+    @Test
+    void appendChannelCacheIsBounded() throws Exception {
+        manager = new FileOperationLogManager(tempDir, 100);
+        manager.initialize();
+
+        for (int i = 0; i < 140; i++) {
+            UUID uuid = UUID.randomUUID();
+            manager.append(new OperationLog(
+                i, uuid, OperationType.SAVE, "test-server",
+                1L, i, 100, "channel-bound", System.currentTimeMillis())).join();
+        }
+
+        java.lang.reflect.Field field =
+            FileOperationLogManager.class.getDeclaredField("appendChannels");
+        field.setAccessible(true);
+        java.util.Map<?, ?> channels = (java.util.Map<?, ?>) field.get(manager);
+        assertTrue(channels.size() <= 128,
+            "append channel cache must stay bounded, got " + channels.size());
     }
 
     /**

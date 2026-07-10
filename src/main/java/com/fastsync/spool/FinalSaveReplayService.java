@@ -1,42 +1,22 @@
 package com.fastsync.spool;
 
 import com.fastsync.database.DatabaseManager;
+import com.fastsync.serialization.CompressionUtil;
 import com.fastsync.util.SchedulerUtil;
 import org.bukkit.plugin.Plugin;
 
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
-import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-/**
- * Periodic replay service for spooled final-saves.
- *
- * <p>On startup, scans the pending directory and replays each file through
- * the DB CAS path. Runs on a repeating timer so newly spooled saves (from
- * runtime queue-full events) are also picked up.
- *
- * <p>Replay strategy:
- * <ul>
- *   <li><b>CAS success</b>: move to done/, notify lock released via Redis.</li>
- *   <li><b>CAS fail + same-fencing self-conflict</b>: update expectedVersion
- *       in the spool file and retry (up to 3 attempts).</li>
- *   <li><b>CAS fail + fencing/session mismatch</b>: move to failed/ with
- *       reason — the lock belongs to a new session, old save must not
- *       overwrite.</li>
- *   <li><b>DB unavailable (SQLException)</b>: leave in pending/, retry
- *       on next cycle.</li>
- * </ul>
- *
- * <p>The CAS-failure classification uses {@link DatabaseManager#getLockState}
- * (one round-trip reading version + fencing + locked_by + lock_session_id)
- * instead of separate getCurrentVersion + getCurrentFencingToken calls.
- * Checking locked_by and lock_session_id prevents wasting a retry attempt
- * when the lock was stolen between the CAS failure and the diagnostic read.
- */
+/** Periodic replay service for durable final-save WAL records. */
 public class FinalSaveReplayService {
 
     private static final int MAX_REPLAY_ATTEMPTS = 3;
@@ -48,12 +28,20 @@ public class FinalSaveReplayService {
     private final int batchSize;
     private final long intervalTicks;
     private final String serverName;
-    /** Called with the player UUID after a successful replay so other servers
-     *  on Redis pub/sub are notified the lock was released. May be null. */
     private final Consumer<UUID> lockReleasedCallback;
     private Object task;
-    private volatile boolean running = false;
+    private volatile boolean running;
     private final AtomicBoolean replaying = new AtomicBoolean(false);
+
+    public record StartupReplayResult(
+            long initialPending,
+            long remainingPending,
+            long failedRecords,
+            int batches) {
+        public boolean isClean() {
+            return remainingPending == 0 && failedRecords == 0;
+        }
+    }
 
     public FinalSaveReplayService(Logger logger, FinalSaveSpool spool,
                                    DatabaseManager databaseManager, Plugin plugin,
@@ -72,13 +60,34 @@ public class FinalSaveReplayService {
     public void start() {
         if (running) return;
         running = true;
-        // The immediate run and timer can overlap during a slow DB recovery.
-        // replayBatch has a CAS guard so only one worker can mutate pending files.
         SchedulerUtil.runAsync(plugin, this::replayBatch);
         task = SchedulerUtil.runAsyncTimer(
             plugin, this::replayBatch, intervalTicks, intervalTicks);
         logger.info("[FinalSaveReplay] Started: batch=" + batchSize
-            + " interval=" + intervalTicks + " ticks");
+            + " interval=" + intervalTicks + " ticks server=" + serverName);
+    }
+
+    /**
+     * Drain recoverable WAL records before login listeners are registered.
+     * The loop stops when a batch makes no progress, indicating that database
+     * recovery or operator intervention is required.
+     */
+    public StartupReplayResult replayPendingOnStartup() {
+        long initialPending = spool.getPendingCount();
+        int batches = 0;
+        while (spool.getPendingCount() > 0) {
+            long before = spool.getPendingCount();
+            int rewritten = replayBatchExclusive();
+            batches++;
+            if (spool.getPendingCount() >= before && rewritten == 0) {
+                break;
+            }
+        }
+        return new StartupReplayResult(
+            initialPending,
+            spool.getPendingCount(),
+            spool.getFailedCount(),
+            batches);
     }
 
     public void stop() {
@@ -111,153 +120,215 @@ public class FinalSaveReplayService {
         }
     }
 
-    private void replayBatchExclusive() {
+    private int replayBatchExclusive() {
         spool.cleanupExpiredFailed();
+        spool.cleanupExpiredDone();
         List<Path> files = spool.listPending(batchSize);
-        if (files.isEmpty()) return;
+        if (files.isEmpty()) return 0;
 
         logger.info("[FinalSaveReplay] Replaying " + files.size() + " spooled saves...");
         int succeeded = 0;
         int failed = 0;
         int retained = 0;
+        int rewritten = 0;
+        Set<UUID> blockedPlayers = new HashSet<>();
+        boolean stopAfterUnknownCorruption = false;
 
         for (Path file : files) {
+            if (stopAfterUnknownCorruption) {
+                retained++;
+                continue;
+            }
+
+            FinalSaveSpoolRecord record = null;
             try {
-                FinalSaveSpoolRecord rec = spool.read(file);
-                if (!databaseManager.getClusterId().equals(rec.clusterId())) {
-                    spool.moveToFailed(file, "CLUSTER_MISMATCH: record=" + rec.clusterId()
-                        + " current=" + databaseManager.getClusterId());
-                    failed++;
-                    continue;
-                }
-                boolean ok = false;
-                try {
-                    ok = databaseManager.saveDataAndReleaseLockClearComponents(
-                        rec.uuid(),
-                        rec.compressedBlob(),
-                        rec.checksum(),
-                        rec.expectedVersion(),
-                        rec.fencingToken(),
-                        rec.serverName(),
-                        rec.lockSessionId()
-                    );
-                } catch (java.sql.SQLException e) {
-                    // DB unavailable — leave in pending for next cycle
-                    logger.log(Level.FINE, "[FinalSaveReplay] DB error replaying " + rec.uuid()
-                        + " — will retry next cycle", e);
+                record = spool.read(file);
+                if (blockedPlayers.contains(record.uuid())) {
                     retained++;
                     continue;
                 }
 
-                if (ok) {
+                if (!databaseManager.getClusterId().equals(record.clusterId())) {
+                    spool.moveToFailed(file, "CLUSTER_MISMATCH: record=" + record.clusterId()
+                        + " current=" + databaseManager.getClusterId());
+                    failed++;
+                    continue;
+                }
+
+                // Never put an unverified disk payload into the authoritative DB.
+                verifyPayload(record);
+
+                boolean saved;
+                try {
+                    saved = databaseManager.saveDataAndReleaseLockClearComponents(
+                        record.uuid(),
+                        record.compressedBlob(),
+                        record.checksum(),
+                        record.expectedVersion(),
+                        record.fencingToken(),
+                        record.serverName(),
+                        record.lockSessionId());
+                } catch (java.sql.SQLException e) {
+                    logger.log(Level.FINE, "[FinalSaveReplay] DB error replaying "
+                        + record.uuid() + "; will retry next cycle", e);
+                    blockedPlayers.add(record.uuid());
+                    retained++;
+                    continue;
+                }
+
+                if (saved) {
                     spool.moveToDone(file);
                     succeeded++;
-                    // Notify other servers via Redis that the lock was released,
-                    // mirroring the normal save path. Without this, servers
-                    // waiting on Redis pub/sub for a RELEASED notification would
-                    // only discover the release on their next DB poll.
-                    if (lockReleasedCallback != null) {
-                        try {
-                            lockReleasedCallback.accept(rec.uuid());
-                        } catch (Exception cbEx) {
-                            logger.log(Level.FINE, "[FinalSaveReplay] lock-released callback failed for "
-                                + rec.uuid(), cbEx);
-                        }
-                    }
-                    logger.info("[FinalSaveReplay] Replayed final save for " + rec.uuid()
-                        + " v" + rec.expectedVersion() + " -> v" + (rec.expectedVersion() + 1));
-                } else {
-                    // CAS failed — read the FULL lock state (version + fencing +
-                    // locked_by + lock_session_id) in ONE round-trip to classify
-                    // the failure precisely. This avoids the imprecision of
-                    // comparing only version + fencing token: if the lock was
-                    // stolen (locked_by / lock_session_id changed) but the
-                    // fencing token happened to match, the old 2-query path
-                    // would waste a retry attempt on a CAS that can never
-                    // succeed.
-                    DatabaseManager.LockState state;
-                    try {
-                        // This state decides whether a WAL record is retried or
-                        // permanently quarantined. A TTL cache is unsafe here:
-                        // ownership can change immediately after a lock steal,
-                        // and the previous cache was invalidated after every
-                        // successful read anyway, yielding no hot-path hits.
-                        state = databaseManager.getLockState(rec.uuid());
-                    } catch (java.sql.SQLException dbEx) {
-                        // DB unavailable during the diagnostic read — keep the
-                        // file in pending and retry next cycle. Moving it to
-                        // failed/ would lose data just because the DB blipped
-                        // during classification.
-                        logger.log(Level.FINE, "[FinalSaveReplay] DB error reading lock state for "
-                            + rec.uuid() + " — will retry next cycle", dbEx);
-                        retained++;
-                        continue;
-                    }
+                    notifyReleased(record.uuid());
+                    logger.info("[FinalSaveReplay] Replayed final save for " + record.uuid()
+                        + " v" + record.expectedVersion() + " -> v"
+                        + (record.expectedVersion() + 1));
+                    continue;
+                }
 
-                    if (state.rowExists()
-                        && state.isHeldBy(rec.serverName(), rec.fencingToken(), rec.lockSessionId())
-                        && state.version() > rec.expectedVersion()) {
-                        // Same-fencing self-conflict: our own earlier save
-                        // advanced the version while this spooled save was
-                        // waiting. Retry with the actual version (up to 3
-                        // attempts). attempts stores prior failed CAS attempts;
-                        // the current DB call is attempt number attempts+1.
-                        int attemptNumber = rec.attempts() + 1;
-                        if (attemptNumber < MAX_REPLAY_ATTEMPTS) {
-                            try {
-                                String retryReason = "same-session conflict: expected v"
-                                    + rec.expectedVersion() + ", actual v" + state.version();
-                                spool.rewriteWithUpdatedVersion(file, state.version(), retryReason);
-                                logger.info("[FinalSaveReplay] Same-fencing retry for " + rec.uuid()
-                                    + ": v" + rec.expectedVersion() + " -> v" + state.version()
-                                    + " (attempt " + attemptNumber + "/" + MAX_REPLAY_ATTEMPTS + ")");
-                                retained++;
-                            } catch (Exception rewriteEx) {
-                                logger.log(Level.WARNING, "[FinalSaveReplay] Failed to rewrite spool for " + rec.uuid(), rewriteEx);
-                                spool.moveToFailed(file, "REWRITE_FAILED: " + rewriteEx.getMessage());
-                                failed++;
-                            }
-                        } else {
-                            spool.moveToFailed(file, "MAX_RETRIES_EXCEEDED: same-fencing conflict after "
-                                + MAX_REPLAY_ATTEMPTS + " attempts");
-                            failed++;
+                DatabaseManager.FinalSaveState state;
+                try {
+                    state = databaseManager.getFinalSaveState(record.uuid());
+                } catch (java.sql.SQLException e) {
+                    logger.log(Level.FINE, "[FinalSaveReplay] DB error reading lock state for "
+                        + record.uuid() + "; will retry next cycle", e);
+                    blockedPlayers.add(record.uuid());
+                    retained++;
+                    continue;
+                }
+
+                if (state.containsAppliedPayload(
+                        record.expectedVersion(), record.checksum(), record.compressedBlob())) {
+                    spool.moveToDone(file);
+                    succeeded++;
+                    notifyReleased(record.uuid());
+                    logger.info("[FinalSaveReplay] WAL record was already committed for "
+                        + record.uuid() + " at v" + state.version()
+                        + "; archived idempotently.");
+                    continue;
+                }
+
+                if (state.rowExists()
+                    && state.isHeldBy(record.serverName(), record.fencingToken(), record.lockSessionId())
+                    && state.version() > record.expectedVersion()) {
+                    int attemptNumber = record.attempts() + 1;
+                    if (attemptNumber < MAX_REPLAY_ATTEMPTS) {
+                        try {
+                            String reason = "same-session conflict: expected v"
+                                + record.expectedVersion() + ", actual v" + state.version();
+                            spool.rewriteWithUpdatedVersion(file, state.version(), reason);
+                            logger.info("[FinalSaveReplay] Same-session retry for " + record.uuid()
+                                + ": v" + record.expectedVersion() + " -> v" + state.version()
+                                + " (attempt " + attemptNumber + "/"
+                                + MAX_REPLAY_ATTEMPTS + ")");
+                            blockedPlayers.add(record.uuid());
+                            retained++;
+                            rewritten++;
+                        } catch (Exception e) {
+                            retainBlocked(file, record.uuid(), blockedPlayers,
+                                "REWRITE_FAILED: " + messageOf(e), e);
+                            retained++;
                         }
                     } else {
-                        // Fencing / session / locked_by mismatch — the lock
-                        // belongs to a new session. The old final save must
-                        // NOT overwrite the newer data. Move to failed/ with
-                        // a detailed reason for manual investigation.
-                        String reason;
-                        if (!state.rowExists()) {
-                            reason = "ROW_NOT_FOUND: player_data row vanished";
-                        } else if (!state.isHeldBy(rec.serverName(), rec.fencingToken(), rec.lockSessionId())) {
-                            reason = "LOCK_NOT_OURS: expected server=" + rec.serverName()
-                                + " ft=" + rec.fencingToken()
-                                + " session=" + rec.lockSessionId()
-                                + ", actual server=" + state.lockedBy()
-                                + " ft=" + state.fencingToken()
-                                + " session=" + state.lockSessionId();
-                        } else {
-                            // Lock is ours but version did not advance —
-                            // unexpected state, do not loop.
-                            reason = "VERSION_NOT_ADVANCED: expected v" + rec.expectedVersion()
-                                + " actual v" + state.version();
-                        }
-                        spool.moveToFailed(file, reason);
-                        failed++;
+                        retainBlocked(file, record.uuid(), blockedPlayers,
+                            "MAX_RETRIES_EXCEEDED: same-session conflict after "
+                                + MAX_REPLAY_ATTEMPTS + " attempts", null);
+                        retained++;
                     }
+                    continue;
                 }
+
+                if (!state.rowExists()) {
+                    spool.moveToFailed(file, "ROW_NOT_FOUND: player_data row vanished");
+                    failed++;
+                    continue;
+                }
+                if (!state.isHeldBy(
+                        record.serverName(), record.fencingToken(), record.lockSessionId())) {
+                    String reason = "LOCK_NOT_OURS: expected server=" + record.serverName()
+                        + " ft=" + record.fencingToken()
+                        + " session=" + record.lockSessionId()
+                        + ", actual server=" + state.lockedBy()
+                        + " ft=" + state.fencingToken()
+                        + " session=" + state.lockSessionId();
+                    spool.moveToFailed(file, reason);
+                    failed++;
+                    continue;
+                }
+
+                // The lock is ours but the version did not advance. Keeping
+                // this newest record pending is safer than applying an older
+                // record and silently rolling the player back.
+                retainBlocked(file, record.uuid(), blockedPlayers,
+                    "VERSION_NOT_ADVANCED: expected v" + record.expectedVersion()
+                        + " actual v" + state.version(), null);
+                retained++;
             } catch (Exception e) {
-                logger.log(Level.WARNING, "[FinalSaveReplay] Failed to process spool file " + file, e);
-                spool.moveToFailed(file, "READ_ERROR: " + e.getMessage());
-                failed++;
+                String reason = "UNVERIFIED_WAL_RECORD: " + messageOf(e);
+                UUID recordUuid = record != null
+                    ? record.uuid()
+                    : spool.tryExtractUuid(file).orElse(null);
+                spool.recordReplayError(reason);
+                logger.log(Level.SEVERE,
+                    "[FinalSaveReplay] Keeping unverified WAL record pending: " + file
+                        + ". Older state will not be applied automatically.", e);
+                if (recordUuid != null) {
+                    blockedPlayers.add(recordUuid);
+                } else {
+                    // The owner cannot be identified, so stop the globally
+                    // ordered pass rather than risk applying that player's
+                    // older state later in this batch.
+                    stopAfterUnknownCorruption = true;
+                }
+                retained++;
             }
         }
 
         spool.recordReplay();
-        if (succeeded > 0 || failed > 0) {
+        if (succeeded > 0 || failed > 0 || retained > 0) {
             logger.info("[FinalSaveReplay] Batch done: " + succeeded + " succeeded, "
                 + failed + " failed, " + retained + " retained for retry.");
         }
+        return rewritten;
+    }
+
+    private static void verifyPayload(FinalSaveSpoolRecord record) throws IOException {
+        if (record.checksum() <= 0) {
+            throw new IOException("WAL record has no verifiable payload checksum");
+        }
+        byte[] raw = CompressionUtil.unwrap(record.compressedBlob());
+        if (!DatabaseManager.verifyChecksum(raw, record.checksum())) {
+            throw new IOException("WAL payload checksum mismatch for " + record.uuid());
+        }
+    }
+
+    private void retainBlocked(Path file, UUID uuid, Set<UUID> blockedPlayers,
+                               String reason, Throwable cause) {
+        blockedPlayers.add(uuid);
+        spool.recordReplayError(reason);
+        String message = "[FinalSaveReplay] Keeping newest WAL record pending for " + uuid
+            + " (" + file.getFileName() + "): " + reason
+            + ". Older records for this player are blocked to prevent rollback.";
+        if (cause == null) {
+            logger.severe(message);
+        } else {
+            logger.log(Level.SEVERE, message, cause);
+        }
+    }
+
+    private void notifyReleased(UUID uuid) {
+        if (lockReleasedCallback == null) return;
+        try {
+            lockReleasedCallback.accept(uuid);
+        } catch (Exception e) {
+            logger.log(Level.FINE,
+                "[FinalSaveReplay] lock-released callback failed for " + uuid, e);
+        }
+    }
+
+    private static String messageOf(Throwable error) {
+        return error.getMessage() != null
+            ? error.getMessage()
+            : error.getClass().getSimpleName();
     }
 }

@@ -14,8 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * decompression failures are surfaced as {@link CorruptDataException} rather
  * than propagated as random exceptions.
  *
- * <p>Pure-Java (LZ4 only, no Paper runtime), so this runs in the standard
- * unit-test suite without Testcontainers.
+ * <p>No Paper runtime or Testcontainers are required.
  */
 class CompressionUtilBoundsTest {
 
@@ -104,6 +103,16 @@ class CompressionUtilBoundsTest {
     }
 
     @Test
+    void unwrapRejectsLegacyV1AndV2Envelopes() {
+        for (byte legacyVersion : new byte[]{1, 2}) {
+            byte[] wrapped = {legacyVersion, 0, 1, 2, 3};
+            CorruptDataException ex = assertThrows(CorruptDataException.class,
+                () -> CompressionUtil.unwrap(wrapped));
+            assertTrue(ex.getMessage().contains("legacy formats are not supported"));
+        }
+    }
+
+    @Test
     void unwrapRejectsUnsupportedFlags() {
         byte[] wrapped = {CompressionUtil.FORMAT_VERSION, (byte) 0x40, 1, 2};
         CorruptDataException ex = assertThrows(CorruptDataException.class,
@@ -179,6 +188,32 @@ class CompressionUtilBoundsTest {
     }
 
     @Test
+    void unwrapRejectsTrailingBytesAfterLz4Frame() {
+        byte[] raw = new byte[4096];
+        byte[] wrapped = CompressionUtil.wrap(raw, 0);
+        assertEquals(CompressionUtil.FLAG_COMPRESSED, wrapped[1]);
+        byte[] polluted = java.util.Arrays.copyOf(wrapped, wrapped.length + 1);
+
+        CorruptDataException ex = assertThrows(CorruptDataException.class,
+            () -> CompressionUtil.unwrap(polluted));
+        assertTrue(ex.getMessage().contains("length mismatch"));
+    }
+
+    @Test
+    void unwrapRejectsTrailingBytesAfterZstdFrame() {
+        byte[] raw = new byte[4096];
+        CompressionUtil.setAlgorithm(CompressionUtil.CompressionAlgorithm.ZSTD);
+        byte[] wrapped = CompressionUtil.wrap(raw, 0);
+        assertEquals(CompressionUtil.FLAG_COMPRESSED | CompressionUtil.FLAG_ALGORITHM_ZSTD,
+            wrapped[1]);
+        byte[] polluted = java.util.Arrays.copyOf(wrapped, wrapped.length + 1);
+
+        CorruptDataException ex = assertThrows(CorruptDataException.class,
+            () -> CompressionUtil.unwrap(polluted));
+        assertTrue(ex.getMessage().contains("length mismatch"));
+    }
+
+    @Test
     void roundTripUncompressedStillWorks() {
         // Below the min-size threshold → uncompressed path.
         byte[] raw = {1, 2, 3, 4, 5};
@@ -188,7 +223,7 @@ class CompressionUtilBoundsTest {
     }
 
     @Test
-    void zstdRoundTripUsesV2AlgorithmFlag() {
+    void zstdRoundTripUsesCurrentAlgorithmFlag() {
         byte[] raw = new byte[64 * 1024];
         for (int i = 0; i < raw.length; i++) raw[i] = (byte) (i % 11);
         CompressionUtil.setAlgorithm(CompressionUtil.CompressionAlgorithm.ZSTD);

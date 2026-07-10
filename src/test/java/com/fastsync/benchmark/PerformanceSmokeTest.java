@@ -184,6 +184,13 @@ class PerformanceSmokeTest {
             for (int size : sizes) {
                 byte[] data = generateCompressibleData(size);
 
+                // Exclude codec/JNI initialization and JIT compilation from the
+                // steady-state throughput guard without weakening its threshold.
+                for (int i = 0; i < 100; i++) {
+                    byte[] warmupCompressed = CompressionUtil.wrap(data, 128);
+                    CompressionUtil.unwrap(warmupCompressed);
+                }
+
                 long start = System.nanoTime();
                 int iterations = 1000;
                 byte[] compressed = null;

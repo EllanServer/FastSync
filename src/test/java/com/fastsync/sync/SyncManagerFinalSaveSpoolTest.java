@@ -4,6 +4,8 @@ import com.fastsync.FastSync;
 import com.fastsync.config.ConfigManager;
 import com.fastsync.data.PlayerData;
 import com.fastsync.database.DatabaseManager;
+import com.fastsync.serialization.CompressionUtil;
+import com.fastsync.spool.EncodedFinalSave;
 import com.fastsync.spool.FinalSaveSpool;
 import com.fastsync.spool.FinalSaveSpoolRecord;
 import org.junit.jupiter.api.Test;
@@ -146,6 +148,49 @@ class SyncManagerFinalSaveSpoolTest {
 
         IllegalStateException error = assertThrows(IllegalStateException.class, manager::initialize);
         assertTrue(error.getMessage().contains("Refusing to start"));
+        assertNull(getField(manager, "asyncExecutor"));
+        assertNull(getField(manager, "finalSaveExecutor"));
+    }
+
+    @Test
+    void productionStartupFailsClosedWhenWalCannotBeReplayed() throws Exception {
+        Path dataDir = tempDir.resolve("plugin-data");
+        Path spoolDir = dataDir.resolve("spool");
+        Files.createDirectories(dataDir);
+
+        byte[] raw = new byte[]{1, 2, 3, 4};
+        FinalSaveSpool seed = new FinalSaveSpool(
+            Logger.getLogger("startup-wal-test"), spoolDir, false, 10, 1_000_000, 7);
+        seed.append(new EncodedFinalSave(
+            UUID.randomUUID(), "cluster-a", "server-a", "session-a", 1, 7,
+            DatabaseManager.computeChecksum(raw), CompressionUtil.wrap(raw, 0),
+            "QUIT", System.currentTimeMillis()));
+
+        FastSync plugin = plugin();
+        when(plugin.getDataFolder()).thenReturn(dataDir.toFile());
+
+        ConfigManager config = mock(ConfigManager.class);
+        when(config.isFinalSaveSpoolEnabled()).thenReturn(true);
+        when(config.getFinalSaveSpoolDir()).thenReturn("spool");
+        when(config.getFinalSaveSpoolMaxFiles()).thenReturn(10);
+        when(config.getFinalSaveSpoolMaxBytes()).thenReturn(1_000_000L);
+        when(config.getFinalSaveSpoolRetainFailedDays()).thenReturn(7);
+        when(config.isFinalSaveSpoolFsync()).thenReturn(false);
+        when(config.isFinalSaveSpoolReplayOnStartup()).thenReturn(true);
+        when(config.getFinalSaveSpoolReplayBatchSize()).thenReturn(10);
+        when(config.getFinalSaveSpoolReplayIntervalTicks()).thenReturn(100L);
+        when(config.getServerName()).thenReturn("server-a");
+        when(config.isProductionEnabled()).thenReturn(true);
+
+        DatabaseManager database = mock(DatabaseManager.class);
+        when(database.getClusterId()).thenReturn("cluster-a");
+        when(database.saveDataAndReleaseLockClearComponents(
+            any(), any(), anyLong(), anyLong(), anyLong(), any(), any()))
+            .thenThrow(new SQLException("database unavailable", "08006"));
+
+        SyncManager manager = new SyncManager(plugin, config, database);
+
+        assertThrows(IllegalStateException.class, manager::initialize);
         assertNull(getField(manager, "asyncExecutor"));
         assertNull(getField(manager, "finalSaveExecutor"));
     }

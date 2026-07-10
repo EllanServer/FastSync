@@ -55,7 +55,8 @@ import java.sql.SQLException;
  * the item duplication bugs that plague other sync plugins.
  *
  * Lock coordination:
- *   - With Redis: pub/sub request/response (proper acknowledgment, not "force entry")
+ *   - With Redis: pub/sub release notification followed by authoritative DB retry
+ *     (a notification timeout never bypasses fencing or forces entry)
  *   - Without Redis: database polling with timeout fallback
  */
 public class SyncManager {
@@ -126,12 +127,14 @@ public class SyncManager {
     // or overwriting the new session's lock/data.
     private final ConcurrentHashMap<UUID, String> playerLockSessions = new ConcurrentHashMap<>();
 
-    // Per-UUID save lock: ensures saves for the same player run sequentially.
+    // Per-UUID fair save lane: ensures saves for the same player run sequentially.
     // Periodic saves use tryLock() and skip if a save is in flight (coalescing —
     // the next periodic save will pick up the latest data).
     // Quit saves use lock() and wait, because they MUST persist the final state.
-    // This prevents unnecessary version conflicts when periodic + quit saves
-    // race for the same player.
+    // Fair locks preserve the queue order of blocking final saves. Online
+    // try-locks honor that queue and cannot barge ahead of a waiting final save.
+    // This gives each player a serial storage lane without dedicating one OS
+    // thread per player.
     private final ConcurrentHashMap<UUID, java.util.concurrent.locks.ReentrantLock> playerSaveLocks = new ConcurrentHashMap<>();
 
     // Per-UUID in-flight gate for ONLINE saves (PERIODIC/DEATH/WORLD_SAVE/BULK).
@@ -309,7 +312,8 @@ public class SyncManager {
                     logger, spoolDir, config.isFinalSaveSpoolFsync(),
                     config.getFinalSaveSpoolMaxFiles(),
                     config.getFinalSaveSpoolMaxBytes(),
-                    config.getFinalSaveSpoolRetainFailedDays());
+                    config.getFinalSaveSpoolRetainFailedDays(),
+                    config.isProductionEnabled());
                 finalSaveStats.setSpool(finalSaveSpool);
                 if (config.isFinalSaveSpoolReplayOnStartup()) {
                     finalSaveReplayService = new com.fastsync.spool.FinalSaveReplayService(
@@ -318,6 +322,21 @@ public class SyncManager {
                         config.getFinalSaveSpoolReplayIntervalTicks(),
                         config.getServerName(),
                         this::notifyLockReleased);
+                    com.fastsync.spool.FinalSaveReplayService.StartupReplayResult startupReplay =
+                        finalSaveReplayService.replayPendingOnStartup();
+                    if (!startupReplay.isClean()) {
+                        String message = "Final-save WAL is not clean after startup replay: initial="
+                            + startupReplay.initialPending()
+                            + ", remaining=" + startupReplay.remainingPending()
+                            + ", failed=" + startupReplay.failedRecords()
+                            + ", batches=" + startupReplay.batches()
+                            + ". Resolve pending/failed records before accepting new player state.";
+                        if (config.isProductionEnabled()) {
+                            throw new IllegalStateException("Refusing to start in production mode: "
+                                + message);
+                        }
+                        logger.severe("[FinalSaveReplay] " + message);
+                    }
                     finalSaveReplayService.start();
                 }
             } catch (Exception e) {
@@ -951,7 +970,7 @@ public class SyncManager {
         // would still see the old offhand on server B if server B's loaded data
         // came from a full Blob that did not contain an offhand field.
         //
-        // The component-storage path's offhandPresent flag (see PlayerDataSerializer)
+        // The component-storage path's offhandState marker (see PlayerDataSerializer)
         // makes the field mandatory in the greenfield format; apply its value,
         // including null, directly.
         if (config.isSyncInventory()) {
@@ -1159,6 +1178,25 @@ public class SyncManager {
         }
     }
 
+    private java.util.concurrent.locks.ReentrantLock playerSaveLock(UUID uuid) {
+        return playerSaveLocks.computeIfAbsent(uuid, ignored -> createPlayerSaveLock());
+    }
+
+    static java.util.concurrent.locks.ReentrantLock createPlayerSaveLock() {
+        return new java.util.concurrent.locks.ReentrantLock(true);
+    }
+
+    /** A zero-timeout timed tryLock honors a fair lock's existing wait queue. */
+    static boolean tryEnterOnlineSaveLane(
+            java.util.concurrent.locks.ReentrantLock saveLock) {
+        try {
+            return saveLock.tryLock(0, java.util.concurrent.TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     /**
      * Collect and save player data on quit (async path).
      *
@@ -1310,8 +1348,7 @@ public class SyncManager {
         // Per-UUID lock ensures this save runs AFTER any in-flight periodic save,
         // preventing version conflicts from concurrent saves for the same player.
         pendingSaveCount.incrementAndGet();
-        java.util.concurrent.locks.ReentrantLock saveLock =
-            playerSaveLocks.computeIfAbsent(uuid, k -> new java.util.concurrent.locks.ReentrantLock());
+        java.util.concurrent.locks.ReentrantLock saveLock = playerSaveLock(uuid);
 
         // Round 16 (P0 #3): QUIT saves go to the dedicated finalSaveExecutor,
         // NOT the main asyncExecutor. This isolates final saves from periodic
@@ -1486,8 +1523,8 @@ public class SyncManager {
         activePlayers.remove(uuid);
 
         // Save synchronously with per-UUID lock to avoid races with any in-flight save
-        java.util.concurrent.locks.ReentrantLock saveLock =
-            playerSaveLocks.computeIfAbsent(uuid, k -> new java.util.concurrent.locks.ReentrantLock());
+        pendingSaveCount.incrementAndGet();
+        java.util.concurrent.locks.ReentrantLock saveLock = playerSaveLock(uuid);
         saveLock.lock();
         try {
             // Refresh version/fencingToken after acquiring lock — same rationale
@@ -1502,6 +1539,7 @@ public class SyncManager {
             playerVersions.remove(uuid);
             playerFencingTokens.remove(uuid); String lockSession = playerLockSessions.remove(uuid);
             clearComponentBaseline(uuid);
+            pendingSaveCount.decrementAndGet();
         }
     }
 
@@ -2456,8 +2494,7 @@ public class SyncManager {
                         return;
                     }
                     pendingSaveCount.incrementAndGet();
-                    java.util.concurrent.locks.ReentrantLock saveLock =
-                        playerSaveLocks.computeIfAbsent(uuid, k -> new java.util.concurrent.locks.ReentrantLock());
+                    java.util.concurrent.locks.ReentrantLock saveLock = playerSaveLock(uuid);
                     // Round 16 (P0 #3): final saves (SHUTDOWN, releaseLock=true)
                     // go to the dedicated finalSaveExecutor so they are not
                     // blocked behind periodic traffic and do not fall back to
@@ -2498,7 +2535,6 @@ public class SyncManager {
                             future.complete(result);
                         });
                     } catch (java.util.concurrent.RejectedExecutionException e) {
-                        pendingSaveCount.decrementAndGet();
                         if (kind == SaveKind.SHUTDOWN) {
                             // SHUTDOWN: synchronous fallback — must persist data.
                             // The final-save queue is full, but shutdown cannot
@@ -2522,6 +2558,8 @@ public class SyncManager {
                                 }
                             } catch (Exception ex) {
                                 result = SaveResult.error(ex.getMessage(), SaveFailureReason.DB_UNAVAILABLE);
+                            } finally {
+                                pendingSaveCount.decrementAndGet();
                             }
                             if (kind.releaseLock) {
                                 finalSaveInProgress.remove(uuid);
@@ -2529,6 +2567,7 @@ public class SyncManager {
                             future.complete(result);
                         } else {
                             // BULK (/saveall): queue full is acceptable — skip.
+                            pendingSaveCount.decrementAndGet();
                             logger.log(Level.WARNING, "Async queue full during " + kind + " save for " + uuid, e);
                             if (isBulk && bulkGate != null) {
                                 bulkGate.set(false);
@@ -2782,8 +2821,7 @@ public class SyncManager {
             }
 
             pendingSaveCount.incrementAndGet();
-            java.util.concurrent.locks.ReentrantLock saveLock =
-                playerSaveLocks.computeIfAbsent(uuid, k -> new java.util.concurrent.locks.ReentrantLock());
+            java.util.concurrent.locks.ReentrantLock saveLock = playerSaveLock(uuid);
             try {
                 asyncExecutor.execute(() -> {
                     // Online save: skip if a save is already in progress for this player.
@@ -2791,7 +2829,7 @@ public class SyncManager {
                     // avoids unnecessary version conflicts and saves CPU/DB load.
                     boolean locked = false;
                     try {
-                        if (!saveLock.tryLock()) {
+                        if (!tryEnterOnlineSaveLane(saveLock)) {
                             if (config.isDebug()) {
                                 logger.fine("Skipping " + finalKind + " save for " + uuid + " — save already in progress");
                             }
@@ -3142,17 +3180,23 @@ public class SyncManager {
         // This prevents unbounded growth of the playerSaveLocks map.
         // Conservative: only remove locks that are neither held nor have waiting
         // threads, to avoid removing a lock that a concurrent save just obtained.
-        playerSaveLocks.entrySet().removeIf(e -> {
-            UUID uuid = e.getKey();
-            if (activePlayers.containsKey(uuid)
-                || pendingData.containsKey(uuid)
-                || pendingEmptyData.contains(uuid)
-                || pendingBypass.contains(uuid)) {
-                return false;
-            }
-            java.util.concurrent.locks.ReentrantLock lock = e.getValue();
-            return !lock.isLocked() && !lock.hasQueuedThreads();
-        });
+        for (UUID uuid : new java.util.ArrayList<>(playerSaveLocks.keySet())) {
+            playerSaveLocks.computeIfPresent(uuid, (key, lock) -> {
+                // Every save increments pendingSaveCount before obtaining its
+                // lock reference. Running this test inside compute serializes
+                // removal with computeIfAbsent in playerSaveLock(): either the
+                // old lane remains, or the new save receives a newly-created
+                // lane after removal. No task can retain an orphaned lock.
+                if (pendingSaveCount.get() != 0
+                    || activePlayers.containsKey(key)
+                    || pendingData.containsKey(key)
+                    || pendingEmptyData.contains(key)
+                    || pendingBypass.contains(key)) {
+                    return lock;
+                }
+                return !lock.isLocked() && !lock.hasQueuedThreads() ? null : lock;
+            });
+        }
 
         // Also clean up onlineSaveInFlight entries for players no longer
         // active/pending. The gate is normally released by the entity-thread
@@ -3503,7 +3547,7 @@ public class SyncManager {
 
             if (componentWrites.isEmpty()) {
                 // No enabled/recognized dirty component produced a payload.
-                // Valid empty state still produces an explicit _present row.
+                // Valid empty state still produces an explicit component envelope.
                 //
                 // Do NOT clear dirty flags here and pretend success — that would
                 // discard the dirty signal without bumping player_data.version

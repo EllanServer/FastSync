@@ -176,9 +176,62 @@ class ConfigManagerProductionSafetyTest {
             "production mode with spool + redis + cluster-id is allowed");
     }
 
+    @Test
+    void rejectsProductionModeWithoutDurableSpoolSettings() throws Exception {
+        ConfigManager config = productionBase();
+        set(config, "finalSaveSpoolFsync", false);
+        assertThrows(RuntimeException.class, config::validateProductionSafety,
+            "production WAL must fsync before acknowledging a final save");
+    }
+
+    @Test
+    void rejectsProductionModeWithoutPeriodicCrashProtection() throws Exception {
+        ConfigManager config = productionBase();
+        set(config, "periodicSave", false);
+        assertThrows(RuntimeException.class, config::validateProductionSafety,
+            "production must bound the state exposed to an ungraceful crash");
+    }
+
+    @Test
+    void rejectsProductionModeWithExcessiveCrashWindow() throws Exception {
+        ConfigManager config = productionBase();
+        set(config, "periodicSaveIntervalSeconds", 61);
+        assertThrows(RuntimeException.class, config::validateProductionSafety,
+            "production must not expose more than 60 seconds of in-memory state");
+    }
+
+    @Test
+    void rejectsProductionModeWithoutRollbackSnapshots() throws Exception {
+        ConfigManager config = productionBase();
+        set(config, "snapshotSaveTrigger", "never");
+        assertThrows(RuntimeException.class, config::validateProductionSafety,
+            "production must retain rollback history");
+    }
+
+    private static ConfigManager productionBase() throws Exception {
+        ConfigManager config = base();
+        set(config, "dbUsername", "appuser");
+        set(config, "dbPassword", "realpass");
+        set(config, "productionEnabled", true);
+        set(config, "productionRequireRedis", true);
+        set(config, "redisEnabled", true);
+        set(config, "finalSaveSpoolEnabled", true);
+        return config;
+    }
+
     /** Start from TestConfigBuilder defaults (which pass validation) and override per-test. */
     private static ConfigManager base() throws Exception {
-        return new TestConfigBuilder().defaults().build();
+        ConfigManager config = new TestConfigBuilder().defaults().build();
+        set(config, "finalSaveSpoolFsync", true);
+        set(config, "finalSaveSpoolReplayOnStartup", true);
+        set(config, "finalSaveSpoolRetainFailedDays", 0);
+        set(config, "periodicSave", true);
+        set(config, "periodicSaveIntervalSeconds", 60);
+        set(config, "verifyChecksum", true);
+        set(config, "conflictRecoveryStrategy", "snapshot");
+        set(config, "snapshotEnabled", true);
+        set(config, "snapshotSaveTrigger", "disconnect,shutdown");
+        return config;
     }
 
     private static void set(ConfigManager config, String fieldName, Object value) throws Exception {

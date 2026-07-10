@@ -33,8 +33,8 @@ import java.util.logging.Level;
  *   2. LZ4 compression to reduce database storage and network transfer
  *   3. Data loaded during login phase (AsyncPlayerPreLoginEvent) - not after joining
  *      Prevents item duplication bugs from "enter server then load" approach
- *   4. Cross-server lock with proper acknowledgment (Redis pub/sub)
- *      NOT HuskSync's broken "petition" that forces entry after timeout
+ *   4. Redis release notifications accelerate retries; authoritative database
+ *      fencing/CAS is always rechecked and timeout never forces entry
  *   5. Dedicated thread pool for async operations (NOT ForkJoinPool.commonPool)
  *   6. Version byte prefix for future serialization format migration
  */

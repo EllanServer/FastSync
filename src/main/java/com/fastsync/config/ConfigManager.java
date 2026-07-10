@@ -490,6 +490,46 @@ public class ConfigManager {
                         + "player's final state. Enable final-save.spool.enabled "
                         + "or disable production mode.");
             }
+            if (!finalSaveSpoolFsync) {
+                throw new RuntimeException(
+                    "production.enabled=true requires final-save.spool.fsync=true. "
+                        + "Without fsync, a reported WAL append can disappear after power loss.");
+            }
+            if (!finalSaveSpoolReplayOnStartup) {
+                throw new RuntimeException(
+                    "production.enabled=true requires final-save.spool.replay-on-startup=true. "
+                        + "Pending final states must be resolved before login is opened.");
+            }
+            if (finalSaveSpoolRetainFailedDays != 0) {
+                throw new RuntimeException(
+                    "production.enabled=true requires final-save.spool.retain-failed-days=0 "
+                        + "(retain forever). Rejected final states must never be deleted "
+                        + "before an operator completes recovery and archival.");
+            }
+            if (!periodicSave || periodicSaveIntervalSeconds > 60) {
+                throw new RuntimeException(
+                    "production.enabled=true requires sync.periodic-save=true and "
+                        + "sync.periodic-save-interval-seconds <= 60. Periodic saves bound "
+                        + "the amount of state exposed to an ungraceful process or host crash.");
+            }
+            if (!verifyChecksum) {
+                throw new RuntimeException(
+                    "production.enabled=true requires conflict.verify-checksum=true. "
+                        + "Corrupt database payloads must be rejected before apply.");
+            }
+            if (!"snapshot".equalsIgnoreCase(conflictRecoveryStrategy)) {
+                throw new RuntimeException(
+                    "production.enabled=true requires conflict.recovery-strategy=snapshot. "
+                        + "Stale writes must be preserved for recovery, never discarded.");
+            }
+            if (!snapshotEnabled || maxSnapshots < 2
+                    || !hasFinalSaveSnapshotTrigger(snapshotSaveTrigger)) {
+                throw new RuntimeException(
+                    "production.enabled=true requires snapshot.enabled=true, "
+                        + "snapshot.max-snapshots >= 2, and snapshot.save-trigger containing "
+                        + "disconnect, shutdown, or always. Rollback history is part of the "
+                        + "production data-safety contract.");
+            }
             // Sync fallback on the event thread blocks the game tick — warn
             // loudly. It is not hard-rejected because a very small server with
             // a fast DB might intentionally accept the risk.
@@ -511,6 +551,18 @@ public class ConfigManager {
         String h = host.trim().toLowerCase(java.util.Locale.ROOT);
         return h.isEmpty() || h.equals("localhost")
             || h.equals("127.0.0.1") || h.equals("::1") || h.equals("[::1]");
+    }
+
+    private static boolean hasFinalSaveSnapshotTrigger(String value) {
+        if (value == null || value.isBlank()) return false;
+        for (String token : value.split(",")) {
+            String trigger = token.trim().toLowerCase(java.util.Locale.ROOT);
+            if (trigger.equals("always") || trigger.equals("disconnect")
+                    || trigger.equals("shutdown")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasPlaintextSsl(String parameters) {
@@ -600,8 +652,8 @@ public class ConfigManager {
             "&c[FastSync] Failed to load your player data. Please try reconnecting.");
         lockTimeoutKickMessage = source.getString("sync.lock-timeout-kick-message",
             "&c[FastSync] Your data is still being saved by another server.");
-        periodicSave = source.getBoolean("sync.periodic-save", false);
-        periodicSaveIntervalSeconds = source.getInt("sync.periodic-save-interval-seconds", 300);
+        periodicSave = source.getBoolean("sync.periodic-save", true);
+        periodicSaveIntervalSeconds = source.getInt("sync.periodic-save-interval-seconds", 60);
         periodicSaveBatchSize = source.getInt("sync.periodic-save-batch-size", 10);
         heartbeatIntervalSeconds = source.getInt("sync.heartbeat-interval-seconds", 10);
 
@@ -721,7 +773,8 @@ public class ConfigManager {
         snapshotEnabled = source.getBoolean("snapshot.enabled", true);
         maxSnapshots = source.getInt("snapshot.max-snapshots", 16);
         snapshotBackupFrequencyMs = source.getLong("snapshot.backup-frequency-ms", 14400000);
-        snapshotSaveTrigger = source.getString("snapshot.save-trigger", "never");
+        snapshotSaveTrigger = source.getString(
+            "snapshot.save-trigger", "disconnect,shutdown");
 
         // Death save
         saveOnDeath = source.getBoolean("sync.save-on-death", false);
@@ -759,7 +812,7 @@ public class ConfigManager {
         finalSaveSpoolReplayOnStartup = source.getBoolean("final-save.spool.replay-on-startup", true);
         finalSaveSpoolReplayIntervalTicks = source.getLong("final-save.spool.replay-interval-ticks", 100);
         finalSaveSpoolReplayBatchSize = source.getInt("final-save.spool.replay-batch-size", 64);
-        finalSaveSpoolRetainFailedDays = source.getInt("final-save.spool.retain-failed-days", 7);
+        finalSaveSpoolRetainFailedDays = source.getInt("final-save.spool.retain-failed-days", 0);
         if (finalSaveSpoolDir == null || finalSaveSpoolDir.isBlank()) {
             finalSaveSpoolDir = "final-save-spool";
         }

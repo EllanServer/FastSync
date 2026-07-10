@@ -82,12 +82,13 @@ public class DatabaseManager implements DatabaseBackend {
     }
 
     /**
-     * Required schema version for this build of FastSync. The v2 schema adds
-     * a {@code cluster_id} column to every table's PRIMARY KEY and introduces
-     * a {@code schema_version} bookkeeping table. FastSync refuses to start
-     * against a database whose schema_version is older (or newer) than this.
+     * Required storage generation for this build. Generation 3 retains the v2
+     * SQL layout but switches player/item payloads to the non-compatible bulk
+     * Paper NBT format. The hard version gate prevents mixed serializers from
+     * silently interpreting inventory data with the wrong representation.
      */
-    private static final int REQUIRED_SCHEMA_VERSION = 2;
+    private static final int REQUIRED_SCHEMA_VERSION = 3;
+    private static final long MYSQL_PACKET_HEADROOM_BYTES = 64L * 1024L;
 
     private final Logger logger;
     private final ConfigManager config;
@@ -202,10 +203,12 @@ public class DatabaseManager implements DatabaseBackend {
 
         dataSource = new HikariDataSource(hikariConfig);
 
+        validateDatabaseDurability();
+
         // Validate the existing schema state BEFORE issuing any DDL.
         // This either (a) greenlights a fresh install (no old tables, no
         // schema_version table) — createTables() will then create everything,
-        // or (b) greenlights an existing v2 install (schema_version row == 2),
+        // or (b) greenlights an existing v3 install (schema_version row == 3),
         // or (c) refuses to start against an old v1 schema (no cluster_id) or
         // a mismatched schema_version.
         validateSchemaVersion();
@@ -223,6 +226,87 @@ public class DatabaseManager implements DatabaseBackend {
         // disable itself in onEnable's catch block).
         validateGreenfieldSchemaStrict();
         logger.info("Database connection established: " + config.getDbHost() + ":" + config.getDbPort() + "/" + config.getDbDatabase());
+    }
+
+    /**
+     * Verify that a successful JDBC commit has crash-durable server settings.
+     * Production mode fails closed; development mode logs every violation.
+     */
+    private void validateDatabaseDurability() throws SQLException {
+        int flushMode;
+        int syncBinlog;
+        boolean logBin;
+        long maxAllowedPacket;
+        try (Connection conn = dataSource.getConnection();
+             var ps = conn.prepareStatement(
+                 "SELECT @@GLOBAL.innodb_flush_log_at_trx_commit, "
+                     + "@@GLOBAL.sync_binlog, @@GLOBAL.log_bin, "
+                     + "@@SESSION.max_allowed_packet");
+             var rs = ps.executeQuery()) {
+            if (!rs.next()) {
+                throw new SQLException("MySQL returned no durability settings row");
+            }
+            flushMode = rs.getInt(1);
+            syncBinlog = rs.getInt(2);
+            logBin = rs.getBoolean(3);
+            maxAllowedPacket = rs.getLong(4);
+        }
+
+        java.util.List<String> violations = durabilityViolations(
+            flushMode, syncBinlog, logBin);
+        String packetViolation = packetSizeViolation(
+            config.getSerializationMaxWrappedBytes(), maxAllowedPacket);
+        if (packetViolation != null) {
+            violations.add(packetViolation);
+        }
+        if (!violations.isEmpty()) {
+            String detail = String.join("; ", violations);
+            if (config.isProductionEnabled()) {
+                throw new SQLException("Unsafe MySQL settings in production: "
+                    + detail);
+            }
+            logger.warning("[Database] Safety warning: " + detail);
+            return;
+        }
+        logger.info("Database durability verified: innodb_flush_log_at_trx_commit="
+            + flushMode + ", log_bin=ON, sync_binlog=" + syncBinlog
+            + ", max_allowed_packet=" + maxAllowedPacket);
+    }
+
+    static java.util.List<String> durabilityViolations(
+            int flushMode, int syncBinlog, boolean logBin) {
+        java.util.List<String> violations = new java.util.ArrayList<>();
+        // MariaDB also supports mode 3, which is at least as durable as mode 1.
+        if (flushMode != 1 && flushMode != 3) {
+            violations.add("innodb_flush_log_at_trx_commit=" + flushMode
+                + " (required: 1; MariaDB 3 is also accepted)");
+        }
+        if (!logBin) {
+            violations.add("log_bin=OFF (binary log is required for point-in-time recovery)");
+        } else if (syncBinlog != 1) {
+            violations.add("sync_binlog=" + syncBinlog + " (required: 1)");
+        }
+        return violations;
+    }
+
+    /**
+     * Reserve protocol/query headroom so the configured largest wrapped Blob
+     * cannot make MySQL reject the packet and close the connection mid-save.
+     */
+    static String packetSizeViolation(int maxWrappedBytes, long maxAllowedPacket) {
+        long safePayloadBytes = maxAllowedPacket - MYSQL_PACKET_HEADROOM_BYTES;
+        if (safePayloadBytes <= 0) {
+            return "max_allowed_packet=" + maxAllowedPacket
+                + " leaves no " + MYSQL_PACKET_HEADROOM_BYTES
+                + "-byte protocol headroom";
+        }
+        if (maxWrappedBytes > safePayloadBytes) {
+            return "serialization.max-wrapped-bytes=" + maxWrappedBytes
+                + " exceeds safe MySQL payload limit " + safePayloadBytes
+                + " (max_allowed_packet=" + maxAllowedPacket
+                + ", reserved headroom=" + MYSQL_PACKET_HEADROOM_BYTES + ")";
+        }
+        return null;
     }
 
     /**
@@ -406,11 +490,8 @@ public class DatabaseManager implements DatabaseBackend {
                     }
                     if (!hasClusterId) {
                         throw new SQLException("Old database tables detected (without cluster_id). " +
-                            "This is a greenfield v2 deployment. Please DROP all fastsync tables first:\n" +
-                            "DROP TABLE IF EXISTS " + componentTable + ";\n" +
-                            "DROP TABLE IF EXISTS " + dataTable + ";\n" +
-                            "DROP TABLE IF EXISTS " + dataTable.replace("player_data", "snapshots") + ";\n" +
-                            "DROP TABLE IF EXISTS " + schemaVersionTable + ";");
+                            "Automatic migration is disabled. Existing tables were not modified. " +
+                            "Back them up, then configure a new empty database or table-prefix.");
                     }
                 }
                 // No old tables, no schema_version — fresh install.
@@ -425,7 +506,8 @@ public class DatabaseManager implements DatabaseBackend {
                         int version = rs.getInt("version");
                         if (version < REQUIRED_SCHEMA_VERSION) {
                             throw new SQLException("Database schema version " + version + " is older than required version " +
-                                REQUIRED_SCHEMA_VERSION + ". Please DROP all fastsync tables and restart.");
+                                REQUIRED_SCHEMA_VERSION + ". Automatic migration is disabled and existing tables were not modified. " +
+                                "Back them up, then use a new empty database or table-prefix.");
                         }
                         if (version > REQUIRED_SCHEMA_VERSION) {
                             throw new SQLException("Database schema version " + version + " is newer than supported version " +
@@ -868,6 +950,32 @@ public class DatabaseManager implements DatabaseBackend {
         }
     }
 
+    /** Full row state used only to classify final-save WAL replay outcomes. */
+    public record FinalSaveState(
+            long version,
+            long fencingToken,
+            String lockedBy,
+            String lockSessionId,
+            long checksum,
+            byte[] data,
+            boolean rowExists) {
+        public boolean isHeldBy(
+                String expectedServer, long expectedFencing, String expectedSession) {
+            if (!rowExists || expectedServer == null || expectedSession == null) return false;
+            return expectedServer.equals(lockedBy)
+                && fencingToken == expectedFencing
+                && expectedSession.equals(lockSessionId);
+        }
+
+        public boolean containsAppliedPayload(
+                long expectedVersion, long expectedChecksum, byte[] expectedData) {
+            return rowExists
+                && version > expectedVersion
+                && checksum == expectedChecksum
+                && java.util.Arrays.equals(data, expectedData);
+        }
+    }
+
     /**
      * Read version, fencing_token, locked_by, and lock_session_id in one query.
      * Returns {@code rowExists=false} if the player_data row does not exist.
@@ -890,6 +998,35 @@ public class DatabaseManager implements DatabaseBackend {
                 r.get(LOCKED_BY_FIELD),
                 r.get(LOCK_SESSION_ID_FIELD),
                 true);
+        }
+    }
+
+    /**
+     * Read enough state to distinguish a CAS conflict from a commit that
+     * succeeded just before the process crashed and archived its WAL record.
+     */
+    public FinalSaveState getFinalSaveState(UUID uuid) throws SQLException {
+        String sql = String.format(
+            "SELECT `version`, `fencing_token`, `locked_by`, `lock_session_id`, "
+                + "`checksum`, `data` FROM `%s` WHERE `cluster_id` = ? AND `uuid` = ?",
+            dataTable);
+        try (Connection conn = dataSource.getConnection();
+             var ps = conn.prepareStatement(sql)) {
+            ps.setString(1, clusterId);
+            ps.setString(2, uuid.toString());
+            try (var rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return new FinalSaveState(-1, -1, null, null, -1, null, false);
+                }
+                return new FinalSaveState(
+                    rs.getLong("version"),
+                    rs.getLong("fencing_token"),
+                    rs.getString("locked_by"),
+                    rs.getString("lock_session_id"),
+                    rs.getLong("checksum"),
+                    rs.getBytes("data"),
+                    true);
+            }
         }
     }
 
@@ -1103,7 +1240,11 @@ public class DatabaseManager implements DatabaseBackend {
         if (data == null || data.length == 0) return 0;
         CRC32 crc = new CRC32();
         crc.update(data);
-        return crc.getValue();
+        long value = crc.getValue();
+        // checksum=0 is the legacy "not computed" sentinel in the schema.
+        // A non-empty payload can legitimately have CRC32 value zero, so map
+        // that one value outside the unsigned 32-bit range to keep it verifiable.
+        return value == 0 ? 0x1_0000_0000L : value;
     }
 
     /**

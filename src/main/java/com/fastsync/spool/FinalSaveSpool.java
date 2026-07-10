@@ -18,24 +18,37 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Disk-backed write-ahead log for final saves rejected by the executor. */
 public final class FinalSaveSpool {
 
     private static final String MAGIC = "FASTSYNC_FINAL_SPOOL";
     private static final String FILE_SUFFIX = ".fspool";
+    private static final String ATOMIC_PROBE_CONTENT = "FASTSYNC_ATOMIC_MOVE_PROBE";
+    private static final String ATOMIC_PROBE_OLD_CONTENT = "FASTSYNC_ATOMIC_MOVE_PROBE_OLD";
+    private static final int RETAIN_DONE_DAYS = 1;
     private static final DateTimeFormatter FILE_TS =
         DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmssSSS'Z'").withZone(ZoneOffset.UTC);
+    private static final Pattern APPEND_TEMP_PATTERN = Pattern.compile(
+        "^(.+\\.fspool)\\.[0-9a-fA-F-]{36}\\.tmp$");
+    private static final Pattern REWRITE_TEMP_PATTERN = Pattern.compile(
+        "^(.+\\.fspool)\\.[0-9a-fA-F-]{36}\\.rewrite\\.tmp$");
+    private static final Pattern ATOMIC_PROBE_PATTERN = Pattern.compile(
+        "^\\.atomic_probe\\.[0-9a-fA-F-]{36}\\.(?:tmp|fspool)$");
 
     private final Logger logger;
     private final Path pendingDir;
     private final Path failedDir;
     private final Path doneDir;
     private final boolean fsync;
+    private final boolean requireDirectoryFsync;
     private final long maxFiles;
     private final long maxBytes;
     private final int retainFailedDays;
@@ -48,16 +61,23 @@ public final class FinalSaveSpool {
     private volatile String lastError;
 
     public FinalSaveSpool(Logger logger, Path baseDir, boolean fsync) throws IOException {
-        this(logger, baseDir, fsync, Long.MAX_VALUE, Long.MAX_VALUE, 7);
+        this(logger, baseDir, fsync, Long.MAX_VALUE, Long.MAX_VALUE, 0, false);
     }
 
     public FinalSaveSpool(Logger logger, Path baseDir, boolean fsync,
                           long maxFiles, long maxBytes, int retainFailedDays) throws IOException {
+        this(logger, baseDir, fsync, maxFiles, maxBytes, retainFailedDays, false);
+    }
+
+    public FinalSaveSpool(Logger logger, Path baseDir, boolean fsync,
+                          long maxFiles, long maxBytes, int retainFailedDays,
+                          boolean requireDirectoryFsync) throws IOException {
         this.logger = logger;
         this.pendingDir = baseDir.resolve("pending");
         this.failedDir = baseDir.resolve("failed");
         this.doneDir = baseDir.resolve("done");
         this.fsync = fsync;
+        this.requireDirectoryFsync = requireDirectoryFsync;
         this.maxFiles = Math.max(1, maxFiles);
         this.maxBytes = Math.max(1, maxBytes);
         this.retainFailedDays = Math.max(0, retainFailedDays);
@@ -66,13 +86,122 @@ public final class FinalSaveSpool {
         Files.createDirectories(failedDir);
         Files.createDirectories(doneDir);
         validateAtomicMoveSupport();
+        fsyncDirectory(pendingDir);
+        fsyncDirectory(failedDir);
+        fsyncDirectory(doneDir);
+        recoverOrphanedTempFiles();
         cleanupExpiredFailed();
+        cleanupExpiredDone();
         scanExistingFiles();
 
         logger.info("[FinalSaveSpool] Initialized: " + pendingCount.get() + " pending files, "
             + totalBytes.get() + " bytes, " + failedCount.get() + " failed files. dir="
             + baseDir + " fsync=" + fsync + " limits=" + this.maxFiles + " files/"
-            + this.maxBytes + " bytes");
+            + this.maxBytes + " bytes strictDirectoryFsync=" + requireDirectoryFsync);
+    }
+
+    /**
+     * Recover complete temp records left by a process crash between fsync and
+     * the final atomic rename. Ignoring these files can discard the only copy
+     * of a player's final state even though the WAL payload reached disk.
+     */
+    private void recoverOrphanedTempFiles() throws IOException {
+        List<Path> tempFiles;
+        try (var stream = Files.list(pendingDir)) {
+            tempFiles = stream
+                .filter(Files::isRegularFile)
+                .filter(path -> {
+                    String name = path.getFileName().toString();
+                    return name.endsWith(".tmp")
+                        || ATOMIC_PROBE_PATTERN.matcher(name).matches();
+                })
+                .sorted()
+                .toList();
+        }
+
+        for (Path temp : tempFiles) {
+            String name = temp.getFileName().toString();
+            if (ATOMIC_PROBE_PATTERN.matcher(name).matches()) {
+                String content = Files.readString(
+                    temp, java.nio.charset.StandardCharsets.UTF_8);
+                if (!ATOMIC_PROBE_CONTENT.equals(content)
+                        && !ATOMIC_PROBE_OLD_CONTENT.equals(content)) {
+                    throw new IOException("Unexpected content in final-save WAL atomic probe: "
+                        + temp + ". Refusing to delete a file that may contain player data.");
+                }
+                Files.deleteIfExists(temp);
+                fsyncDirectory(pendingDir);
+                logger.warning("[FinalSaveSpool] Removed crash-left atomic-move probe: "
+                    + temp.getFileName());
+                continue;
+            }
+
+            Matcher rewrite = REWRITE_TEMP_PATTERN.matcher(name);
+            if (rewrite.matches()) {
+                recoverRewriteTemp(temp, pendingDir.resolve(rewrite.group(1)));
+                continue;
+            }
+
+            Matcher append = APPEND_TEMP_PATTERN.matcher(name);
+            if (append.matches()) {
+                recoverAppendTemp(temp, pendingDir.resolve(append.group(1)));
+                continue;
+            }
+
+            throw new IOException("Unknown temp file in final-save WAL: " + temp
+                + ". Refusing to ignore a file that may contain player data.");
+        }
+    }
+
+    private void recoverAppendTemp(Path temp, Path intendedTarget) throws IOException {
+        FinalSaveSpoolRecord record;
+        try {
+            record = read(temp);
+        } catch (IOException e) {
+            throw new IOException("Incomplete or corrupt final-save WAL temp file: " + temp
+                + ". Preserve it for manual recovery; startup cannot continue safely.", e);
+        }
+
+        Path target = Files.exists(intendedTarget)
+            ? recoveredPath(record)
+            : intendedTarget;
+        commitPendingAtomically(temp, target);
+        fsyncDirectory(pendingDir);
+        logger.warning("[FinalSaveSpool] Recovered crash-left WAL temp file: "
+            + temp.getFileName() + " -> " + target.getFileName());
+    }
+
+    private void recoverRewriteTemp(Path temp, Path original) throws IOException {
+        try {
+            read(temp);
+        } catch (IOException e) {
+            if (Files.exists(original)) {
+                Files.deleteIfExists(temp);
+                fsyncDirectory(pendingDir);
+                logger.log(Level.WARNING,
+                    "[FinalSaveSpool] Removed incomplete retry temp; original WAL record is intact: "
+                        + original.getFileName(), e);
+                return;
+            }
+            throw new IOException("Corrupt retry temp has no original WAL record: " + temp, e);
+        }
+
+        replacePendingAtomically(temp, original);
+        fsyncDirectory(pendingDir);
+        logger.warning("[FinalSaveSpool] Recovered crash-left WAL retry temp: "
+            + temp.getFileName() + " -> " + original.getFileName());
+    }
+
+    private Path recoveredPath(FinalSaveSpoolRecord record) {
+        long sequence = fileSequence.incrementAndGet();
+        String fileName = FILE_TS.format(Instant.ofEpochMilli(record.createdAt()))
+            + "_" + String.format(java.util.Locale.ROOT, "%019d", sequence)
+            + "_" + record.uuid()
+            + "_v" + record.expectedVersion()
+            + "_ft" + record.fencingToken()
+            + "_recovered_" + UUID.randomUUID()
+            + FILE_SUFFIX;
+        return pendingDir.resolve(fileName);
     }
 
     private void scanExistingFiles() throws IOException {
@@ -112,6 +241,7 @@ public final class FinalSaveSpool {
             + "_" + encoded.uuid()
             + "_v" + encoded.expectedVersion()
             + "_ft" + encoded.fencingToken()
+            + "_" + UUID.randomUUID()
             + FILE_SUFFIX;
         Path dst = pendingDir.resolve(fileName);
         Path tmp = pendingDir.resolve(fileName + "." + UUID.randomUUID() + ".tmp");
@@ -126,9 +256,9 @@ public final class FinalSaveSpool {
             }
             commitPendingAtomically(tmp, dst);
             moved = true;
-            fsyncDirectory(pendingDir);
             pendingCount.incrementAndGet();
             totalBytes.addAndGet(newSize);
+            fsyncDirectory(pendingDir);
         } finally {
             if (!moved) {
                 try { Files.deleteIfExists(tmp); } catch (IOException cleanupError) {
@@ -181,23 +311,38 @@ public final class FinalSaveSpool {
      * Throws IOException if atomic move is not supported — refuses to start.
      */
     private void validateAtomicMoveSupport() throws IOException {
-        Path probeSrc = pendingDir.resolve(".atomic_probe." + UUID.randomUUID() + ".tmp");
-        Path probeDst = pendingDir.resolve(".atomic_probe." + UUID.randomUUID() + ".fspool");
+        UUID probeId = UUID.randomUUID();
+        Path probeSrc = pendingDir.resolve(".atomic_probe." + probeId + ".tmp");
+        Path probeDst = pendingDir.resolve(".atomic_probe." + probeId + ".fspool");
         try {
-            Files.writeString(probeSrc, "FASTSYNC_ATOMIC_MOVE_PROBE",
+            Files.writeString(probeSrc, ATOMIC_PROBE_CONTENT,
                 java.nio.charset.StandardCharsets.UTF_8,
                 java.nio.file.StandardOpenOption.CREATE_NEW,
                 java.nio.file.StandardOpenOption.WRITE);
-            Files.move(probeSrc, probeDst, StandardCopyOption.ATOMIC_MOVE);
-            if (!Files.exists(probeDst)) {
-                throw new IOException("Atomic move probe reported success but destination does not exist: " + probeDst);
+            Files.writeString(probeDst, ATOMIC_PROBE_OLD_CONTENT,
+                java.nio.charset.StandardCharsets.UTF_8,
+                java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.StandardOpenOption.WRITE);
+            Files.move(probeSrc, probeDst,
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING);
+            if (!Files.exists(probeDst)
+                    || !ATOMIC_PROBE_CONTENT.equals(Files.readString(
+                        probeDst, java.nio.charset.StandardCharsets.UTF_8))) {
+                throw new IOException("Atomic replacement probe did not replace its destination: "
+                    + probeDst);
             }
         } catch (AtomicMoveNotSupportedException e) {
             throw new IOException(
-                "Final-save spool pending directory does not support atomic moves: "
+                "Final-save spool pending directory does not support atomic replacement: "
                     + pendingDir
-                    + " — refusing to start. Use a local POSIX filesystem such as ext4/xfs, "
+                    + " - refusing to start. Use a local POSIX filesystem such as ext4/xfs, "
                     + "not NFS/CIFS/FUSE/network mounts.",
+                e);
+        } catch (IOException e) {
+            throw new IOException(
+                "Final-save spool pending directory failed its atomic replacement probe: "
+                    + pendingDir + ". Refusing to start because retry WAL rewrites would be unsafe.",
                 e);
         } finally {
             try { Files.deleteIfExists(probeSrc); } catch (IOException ignored) {}
@@ -222,6 +367,20 @@ public final class FinalSaveSpool {
         }
     }
 
+    /** Atomically replace an existing pending record with a completed retry rewrite. */
+    private static void replacePendingAtomically(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target,
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            throw new IOException(
+                "Final-save spool cannot recover retry record atomically: "
+                    + source + " -> " + target,
+                e);
+        }
+    }
+
     /**
      * Archive a file (done/failed) with best-effort atomic move. Falls back to
      * non-atomic if the filesystem doesn't support it — these are already-applied
@@ -236,18 +395,23 @@ public final class FinalSaveSpool {
     }
 
     /**
-     * Fsync the directory to ensure the rename directory entry is durable.
-     * On filesystems that don't support directory channel fsync, logs a warning
-     * but does not fail — file contents are already fsynced.
+     * Fsync the directory to ensure the atomic rename itself is durable.
+     * A requested fsync is part of the WAL contract, so unsupported directory
+     * syncing fails closed instead of reporting a potentially unsafe success.
      */
-    private void fsyncDirectory(Path dir) {
+    private void fsyncDirectory(Path dir) throws IOException {
         if (!fsync) return;
-        try (var channel = java.nio.channels.FileChannel.open(dir, java.nio.file.StandardOpenOption.READ)) {
+        try (var channel = java.nio.channels.FileChannel.open(
+                dir, java.nio.file.StandardOpenOption.READ)) {
             channel.force(true);
         } catch (IOException | UnsupportedOperationException e) {
+            if (requireDirectoryFsync) {
+                throw new IOException("Directory fsync failed for final-save WAL: " + dir
+                    + ". Refusing to claim durable WAL support on this filesystem.", e);
+            }
             logger.log(Level.WARNING,
-                "[FinalSaveSpool] Directory fsync not supported for " + dir
-                    + ". File contents are fsynced, but directory entry durability may depend on filesystem/journal.",
+                "[FinalSaveSpool] Directory fsync is unsupported for " + dir
+                    + ". File contents are synced, but rename durability depends on the filesystem.",
                 e);
         }
     }
@@ -258,6 +422,7 @@ public final class FinalSaveSpool {
         try {
             archiveBestEffort(file, doneDir.resolve(file.getFileName()));
             decrementPending(size);
+            syncArchiveDirectories(doneDir, "archive applied WAL");
         } catch (IOException moveError) {
             logger.log(Level.WARNING, "[FinalSaveSpool] Failed to archive " + file
                 + " in done/; deleting the already-applied pending record", moveError);
@@ -281,6 +446,7 @@ public final class FinalSaveSpool {
             decrementPending(size);
             failedCount.incrementAndGet();
             lastError = reason;
+            syncArchiveDirectories(failedDir, "archive rejected WAL");
         } catch (IOException e) {
             logger.log(Level.WARNING, "[FinalSaveSpool] Failed to move " + file + " to failed/", e);
             return;
@@ -291,6 +457,20 @@ public final class FinalSaveSpool {
             Files.writeString(reasonFile, "reason=" + nonNull(reason) + "\ntime=" + Instant.now() + "\n");
         } catch (IOException e) {
             logger.log(Level.WARNING, "[FinalSaveSpool] Failed to write reason for " + target, e);
+        }
+    }
+
+    private void syncArchiveDirectories(Path targetDir, String operation) {
+        try {
+            // Persist the destination link before the source unlink. If power
+            // fails between the two forces, recovery sees at least one copy.
+            fsyncDirectory(targetDir);
+            fsyncDirectory(pendingDir);
+        } catch (IOException e) {
+            lastError = operation + " directory fsync failed: " + e.getMessage();
+            logger.log(Level.SEVERE,
+                "[FinalSaveSpool] " + operation
+                    + " completed, but its directory metadata could not be synced.", e);
         }
     }
 
@@ -324,7 +504,7 @@ public final class FinalSaveSpool {
             : new ArrayList<>(files.subList(0, maxBatch));
     }
 
-    /** Read and validate a spool record. Version 1 remains readable. */
+    /** Read and validate a current-generation spool record. */
     public FinalSaveSpoolRecord read(Path file) throws IOException {
         try (var fis = Files.newInputStream(file);
              var bis = new java.io.BufferedInputStream(fis);
@@ -334,8 +514,10 @@ public final class FinalSaveSpool {
                 throw new IOException("Invalid magic: " + magic);
             }
             int formatVersion = dis.readInt();
-            if (formatVersion < 1 || formatVersion > FinalSaveSpoolRecord.CURRENT_FORMAT) {
-                throw new IOException("Unsupported spool format: " + formatVersion);
+            if (formatVersion != FinalSaveSpoolRecord.CURRENT_FORMAT) {
+                throw new IOException("Unsupported spool format " + formatVersion
+                    + " (required " + FinalSaveSpoolRecord.CURRENT_FORMAT
+                    + "); legacy player payloads are not replayable");
             }
 
             UUID uuid;
@@ -352,16 +534,12 @@ public final class FinalSaveSpool {
             long checksum = dis.readLong();
             String saveKind = dis.readUTF();
             long createdAt = dis.readLong();
-            int attempts = 0;
-            String lastRecordError = null;
-            if (formatVersion >= 2) {
-                attempts = dis.readInt();
-                if (attempts < 0) {
-                    throw new IOException("Invalid negative replay attempt count: " + attempts);
-                }
-                String encodedError = dis.readUTF();
-                lastRecordError = encodedError.isEmpty() ? null : encodedError;
+            int attempts = dis.readInt();
+            if (attempts < 0) {
+                throw new IOException("Invalid negative replay attempt count: " + attempts);
             }
+            String encodedError = dis.readUTF();
+            String lastRecordError = encodedError.isEmpty() ? null : encodedError;
 
             int blobLen = dis.readInt();
             int maxBlobBytes = CompressionUtil.getMaxWrappedBytes();
@@ -403,10 +581,10 @@ public final class FinalSaveSpool {
                 throw new IOException("Final-save spool byte limit would be exceeded by rewrite: "
                     + projectedBytes + " > " + maxBytes);
             }
-            commitPendingAtomically(tmp, file);
+            replacePendingAtomically(tmp, file);
             moved = true;
-            fsyncDirectory(pendingDir);
             totalBytes.updateAndGet(value -> Math.max(0, value - oldSize + newSize));
+            fsyncDirectory(pendingDir);
         } finally {
             if (!moved) {
                 try {
@@ -426,6 +604,7 @@ public final class FinalSaveSpool {
 
     /** Remove failed records older than the configured retention period. */
     public synchronized void cleanupExpiredFailed() {
+        if (retainFailedDays == 0) return;
         Instant cutoff = Instant.now().minus(retainFailedDays, ChronoUnit.DAYS);
         try (var stream = Files.list(failedDir)) {
             for (Path file : stream.filter(this::isSpoolFile).toList()) {
@@ -441,6 +620,29 @@ public final class FinalSaveSpool {
             }
         } catch (IOException e) {
             logger.log(Level.WARNING, "[FinalSaveSpool] Failed to scan failed records", e);
+        }
+    }
+
+    /**
+     * Applied records are retained briefly for forensics, then removed so the
+     * done directory cannot grow without bound and consume space needed by
+     * authoritative pending WAL records.
+     */
+    public synchronized void cleanupExpiredDone() {
+        Instant cutoff = Instant.now().minus(RETAIN_DONE_DAYS, ChronoUnit.DAYS);
+        try (var stream = Files.list(doneDir)) {
+            for (Path file : stream.filter(this::isSpoolFile).toList()) {
+                try {
+                    if (Files.getLastModifiedTime(file).toInstant().isAfter(cutoff)) continue;
+                    Files.deleteIfExists(file);
+                } catch (IOException e) {
+                    logger.log(Level.WARNING,
+                        "[FinalSaveSpool] Failed to expire applied WAL " + file, e);
+                }
+            }
+        } catch (IOException e) {
+            logger.log(Level.WARNING,
+                "[FinalSaveSpool] Failed to scan applied WAL records", e);
         }
     }
 
@@ -477,6 +679,17 @@ public final class FinalSaveSpool {
         return safeLastModified(file);
     }
 
+    /** Best-effort UUID extraction used to block older records after a corrupt read. */
+    public Optional<UUID> tryExtractUuid(Path file) {
+        String[] parts = file.getFileName().toString().split("_", 4);
+        if (parts.length < 4) return Optional.empty();
+        try {
+            return Optional.of(UUID.fromString(parts[2]));
+        } catch (IllegalArgumentException e) {
+            return Optional.empty();
+        }
+    }
+
     public long getPendingCount() { return pendingCount.get(); }
     public long getFailedCount() { return failedCount.get(); }
     public long getTotalBytes() { return totalBytes.get(); }
@@ -484,6 +697,11 @@ public final class FinalSaveSpool {
     public String getLastError() { return lastError; }
 
     public void recordReplay() {
+        lastReplayAt = System.currentTimeMillis();
+    }
+
+    public void recordReplayError(String error) {
+        lastError = error;
         lastReplayAt = System.currentTimeMillis();
     }
 }
