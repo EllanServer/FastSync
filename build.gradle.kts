@@ -131,7 +131,7 @@ dependencies {
     // Sparrow libraries: loaded by FastSyncPluginLoader from Momirealms at
     // runtime because Paper's plugin.yml libraries only target Maven Central.
     // sparrow-redis-message-broker removed — replaced by Redisson.
-    implementation("net.momirealms:sparrow-nbt:0.18.8")
+    implementation("net.momirealms:sparrow-nbt:0.18.9")
     implementation("net.momirealms:sparrow-yaml:1.0.8")
 
     // Test
